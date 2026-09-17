@@ -278,6 +278,12 @@ OCR engine exceptions, corrupt inputs, or missing artifacts remain document-stag
 failures. Native Tesseract diagnostics are suppressed at the console boundary;
 the pipeline's structured progress, warning, and error records remain visible.
 
+Each document's native OCR call runs in a disposable child process. A heap
+corruption or access violation inside PyMuPDF/Tesseract therefore fails only that
+document: the parent records the worker exit code and continues with the next
+pending report. Repeating the normal `ocr` command skips that failed document;
+`retry-failed --stage ocr` is reserved for an intentional later retry.
+
 ### Derived formats
 
 Page JSONL is the canonical NLP extraction artifact:

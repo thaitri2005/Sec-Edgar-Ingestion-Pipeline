@@ -67,6 +67,10 @@ Live exchange crawling and post-2025 updates are outside this milestone.
   quality warning rather than a document failure.
 - Native MuPDF/Tesseract diagnostic noise is suppressed while structured stage
   warnings, failures, progress, throughput, and ETA remain visible.
+- OCR is isolated per document in a spawned worker process. The production
+  `SSH_2024_5d1b4beb` file reproducibly triggered Windows heap corruption
+  (`0xC0000374`); the parent contained and recorded that failure, then completed
+  the next two reports successfully instead of terminating the full run.
 
 ### Implementation checkpoint — 2026-09-13
 

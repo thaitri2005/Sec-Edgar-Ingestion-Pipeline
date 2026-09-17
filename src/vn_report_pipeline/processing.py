@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
 import os
+import queue
 import re
 import sys
 import time
 import unicodedata
 from collections import Counter
 from contextlib import contextmanager
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
 
 from vn_report_pipeline.config import AppConfig
 from vn_report_pipeline.logging_config import log_event
@@ -214,7 +216,6 @@ class ProcessingService:
         return {"status": status, "page_count": len(pages), "low_quality_pages": low}
 
     def _ocr_one(self, row: dict[str, Any]) -> dict[str, Any]:
-        pymupdf = _pymupdf()
         pdf = self.repository.artifact(row["document_id"], ArtifactKind.PDF)
         native = self.repository.artifact(
             row["document_id"],
@@ -224,7 +225,6 @@ class ProcessingService:
         if pdf is None or native is None:
             raise ValueError("PDF or native page artifact is missing")
         pages = _read_jsonl(self.storage.resolve(native["local_path"]))
-        by_page = {int(page["page_number"]): page for page in pages}
         ocr_total = sum(bool(page["needs_ocr"]) for page in pages)
         self.logger.info(
             "OCR document %s (%s %s): %s pages require OCR",
@@ -233,63 +233,51 @@ class ProcessingService:
             row["report_year"],
             ocr_total,
         )
-        languages = "+".join(self.config.ocr.languages)
-        tessdata = str(self.config.ocr.tessdata) if self.config.ocr.tessdata else None
-        with pymupdf.open(self.storage.resolve(pdf["local_path"])) as document:
-            if document.page_count != len(pages):
-                raise ValueError("PDF and native JSONL page counts differ")
-            ocr_processed = 0
-            last_page_progress = time.monotonic()
-            for index, page in enumerate(document):
-                current = by_page[index + 1]
-                if not current["needs_ocr"]:
-                    continue
-                with _silence_native_stderr():
-                    textpage = page.get_textpage_ocr(
-                        language=languages,
-                        dpi=self.config.ocr.dpi,
-                        full=True,
-                        tessdata=tessdata,
-                    )
-                text = page.get_text("text", textpage=textpage, sort=True)
-                quality = _quality(
-                    text, self.config.extraction.minimum_characters_per_page
-                )
-                replacement = _page_dict(
-                    row, index + 1, text, "ocr", page.rect, quality
-                )
-                if replacement["quality_score"] >= current["quality_score"]:
-                    by_page[index + 1] = replacement
-                ocr_processed += 1
-                now = time.monotonic()
-                if now - last_page_progress >= 30 or ocr_processed == ocr_total:
-                    self.logger.info(
-                        "OCR document %s: %s/%s OCR pages completed",
-                        row["document_id"],
-                        ocr_processed,
-                        ocr_total,
-                    )
-                    last_page_progress = now
-        selected = [by_page[number] for number in sorted(by_page)]
         relative = self.storage.pages_path(
             self.config.ocr.profile,
             row["ticker"],
             row["report_year"],
             row["document_id"],
         )
-        stored = self.storage.write_atomic(relative, _jsonl_chunks(selected))
+        job = {
+            "document": {
+                "document_id": row["document_id"],
+                "ticker": row["ticker"],
+                "report_year": int(row["report_year"]),
+            },
+            "pdf_path": str(self.storage.resolve(pdf["local_path"])),
+            "native_path": str(self.storage.resolve(native["local_path"])),
+            "storage_root": str(self.storage.root),
+            "output_relative": relative.as_posix(),
+            "languages": "+".join(self.config.ocr.languages),
+            "dpi": self.config.ocr.dpi,
+            "tessdata": str(self.config.ocr.tessdata)
+            if self.config.ocr.tessdata
+            else None,
+            "minimum_characters": self.config.extraction.minimum_characters_per_page,
+        }
+        result = _run_isolated_ocr(
+            job,
+            lambda processed, total: self.logger.info(
+                "OCR document %s: %s/%s OCR pages completed",
+                row["document_id"],
+                processed,
+                total,
+            ),
+        )
+        selected = _read_jsonl(self.storage.resolve(relative))
         self.repository.save_artifact(
             row["document_id"],
             ArtifactKind.PAGES_OCR,
             self.config.ocr.profile,
             relative.as_posix(),
-            stored.file_size,
-            stored.checksum,
+            int(result["file_size"]),
+            str(result["checksum"]),
         )
         self.repository.save_pages(
             row["document_id"], self.config.ocr.profile, selected
         )
-        unresolved = sum(bool(page["needs_ocr"]) for page in selected)
+        unresolved = int(result["unresolved"])
         if unresolved:
             self.logger.warning(
                 "OCR completed for %s with %s unresolved blank or sparse pages",
@@ -338,6 +326,127 @@ class ProcessingService:
             Stage.OCR: self.config.ocr.profile,
             Stage.NORMALIZATION: self.config.normalization.profile,
         }[stage]
+
+
+def _run_isolated_ocr(
+    job: dict[str, Any],
+    on_progress: Callable[[int, int], None],
+    worker_target: Callable[[dict[str, Any], Any], None] | None = None,
+) -> dict[str, Any]:
+    context = multiprocessing.get_context("spawn")
+    messages = context.Queue()
+    process = context.Process(
+        target=worker_target or _ocr_worker,
+        args=(job, messages),
+        name=f"ocr-{job.get('document', {}).get('document_id', 'unknown')}",
+    )
+    result: dict[str, Any] | None = None
+    worker_error: str | None = None
+
+    def receive(message: dict[str, Any]) -> None:
+        nonlocal result, worker_error
+        kind = message.get("kind")
+        if kind == "progress":
+            on_progress(int(message["processed"]), int(message["total"]))
+        elif kind == "result":
+            result = message
+        elif kind == "error":
+            worker_error = str(message["error"])
+
+    process.start()
+    try:
+        while process.is_alive():
+            try:
+                receive(messages.get(timeout=1))
+            except queue.Empty:
+                continue
+        process.join()
+        while True:
+            try:
+                receive(messages.get_nowait())
+            except queue.Empty:
+                break
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+        messages.close()
+        messages.join_thread()
+
+    if process.exitcode != 0:
+        unsigned = (process.exitcode or 0) & 0xFFFFFFFF
+        raise RuntimeError(
+            f"isolated OCR worker crashed with exit code {process.exitcode} "
+            f"(0x{unsigned:08X})"
+        )
+    if worker_error:
+        raise RuntimeError(worker_error)
+    if result is None:
+        raise RuntimeError("isolated OCR worker exited without a result")
+    return result
+
+
+def _ocr_worker(job: dict[str, Any], messages: Any) -> None:
+    try:
+        pymupdf = _pymupdf()
+        row = dict(job["document"])
+        pages = _read_jsonl(Path(job["native_path"]))
+        by_page = {int(page["page_number"]): page for page in pages}
+        ocr_total = sum(bool(page["needs_ocr"]) for page in pages)
+        with pymupdf.open(Path(job["pdf_path"])) as document:
+            if document.page_count != len(pages):
+                raise ValueError("PDF and native JSONL page counts differ")
+            ocr_processed = 0
+            last_page_progress = time.monotonic()
+            for index, page in enumerate(document):
+                current = by_page[index + 1]
+                if not current["needs_ocr"]:
+                    continue
+                with _silence_native_stderr():
+                    textpage = page.get_textpage_ocr(
+                        language=str(job["languages"]),
+                        dpi=int(job["dpi"]),
+                        full=True,
+                        tessdata=job.get("tessdata"),
+                    )
+                text = page.get_text("text", textpage=textpage, sort=True)
+                quality = _quality(text, int(job["minimum_characters"]))
+                replacement = _page_dict(
+                    row, index + 1, text, "ocr", page.rect, quality
+                )
+                if replacement["quality_score"] >= current["quality_score"]:
+                    by_page[index + 1] = replacement
+                ocr_processed += 1
+                now = time.monotonic()
+                if now - last_page_progress >= 30 or ocr_processed == ocr_total:
+                    messages.put(
+                        {
+                            "kind": "progress",
+                            "processed": ocr_processed,
+                            "total": ocr_total,
+                        }
+                    )
+                    last_page_progress = now
+        selected = [by_page[number] for number in sorted(by_page)]
+        storage = LocalStorage(Path(job["storage_root"]))
+        stored = storage.write_atomic(
+            PurePosixPath(job["output_relative"]), _jsonl_chunks(selected)
+        )
+        messages.put(
+            {
+                "kind": "result",
+                "file_size": stored.file_size,
+                "checksum": stored.checksum,
+                "unresolved": sum(bool(page["needs_ocr"]) for page in selected),
+            }
+        )
+    except Exception as error:
+        messages.put(
+            {
+                "kind": "error",
+                "error": f"{type(error).__name__}: {error}",
+            }
+        )
 
 
 def _pymupdf():

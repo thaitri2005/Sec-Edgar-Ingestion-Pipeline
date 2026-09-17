@@ -104,6 +104,8 @@ Native extraction produced usable page artifacts for 13,858 reports; 26 malforme
 source PDFs are recorded as permanent extraction failures. Selective `vie+eng`
 OCR is now in bounded corpus calibration. A scanned 29-page production report
 completed with 36,748 extracted characters and one sparse-page quality warning.
+Native OCR is isolated per document so a PyMuPDF/Tesseract process crash is
+recorded against one report while the parent continues the production run.
 
 ## Plan Maintenance
 

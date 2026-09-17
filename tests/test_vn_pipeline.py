@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import sqlite3
 import zipfile
 from pathlib import Path
@@ -17,7 +18,7 @@ from vn_report_pipeline.config import DownloadConfig
 from vn_report_pipeline.metadata import MetadataRepository
 from vn_report_pipeline.models import CatalogDocument, RunStatus, Stage, StageStatus
 from vn_report_pipeline.operations import verify_run
-from vn_report_pipeline.processing import ProcessingService
+from vn_report_pipeline.processing import ProcessingService, _run_isolated_ocr
 from vn_report_pipeline.storage import LocalStorage
 
 
@@ -82,6 +83,42 @@ class FakeResponse:
 
     def close(self) -> None:
         return None
+
+
+def _crashing_ocr_worker(_job, _messages) -> None:
+    os._exit(77)
+
+
+def _successful_ocr_worker(_job, messages) -> None:
+    messages.put({"kind": "progress", "processed": 2, "total": 2})
+    messages.put(
+        {
+            "kind": "result",
+            "file_size": 123,
+            "checksum": "fixture",
+            "unresolved": 1,
+        }
+    )
+
+
+def test_isolated_ocr_worker_reports_progress_and_result() -> None:
+    progress = []
+    result = _run_isolated_ocr(
+        {"document": {"document_id": "fixture"}},
+        lambda processed, total: progress.append((processed, total)),
+        _successful_ocr_worker,
+    )
+    assert progress == [(2, 2)]
+    assert result["checksum"] == "fixture"
+
+
+def test_isolated_ocr_worker_contains_native_crash() -> None:
+    with pytest.raises(RuntimeError, match="exit code 77"):
+        _run_isolated_ocr(
+            {"document": {"document_id": "crash-fixture"}},
+            lambda _processed, _total: None,
+            _crashing_ocr_worker,
+        )
 
 
 def test_incomplete_body_retries_from_partial_file(tmp_path: Path, monkeypatch) -> None:
