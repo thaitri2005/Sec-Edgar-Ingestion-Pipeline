@@ -16,6 +16,7 @@ from vn_report_pipeline.metadata import MetadataRepository
 from vn_report_pipeline.models import Stage
 from vn_report_pipeline.operations import verify_run
 from vn_report_pipeline.processing import ProcessingService
+from vn_report_pipeline.quality import audit_run
 from vn_report_pipeline.storage import LocalStorage
 
 
@@ -52,6 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--run-id", type=int)
     verify.add_argument("--full-checksum", action="store_true")
     verify.add_argument("--mark-failed", action="store_true")
+    audit = sub.add_parser(
+        "audit-quality", help="Classify normalized text as PASS, WARN, or EXCLUDE"
+    )
+    audit.add_argument("--run-id", type=int)
+    audit.add_argument("--limit", type=int)
     retry = sub.add_parser("retry-failed", help="Reset and retry one failed stage")
     retry.add_argument("--run-id", type=int)
     retry.add_argument(
@@ -159,7 +165,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "verify":
                 run_id = _run_id(repository, args.run_id)
                 valid, total, issues = verify_run(
-                    repository, storage, run_id, args.full_checksum, args.mark_failed
+                    repository,
+                    storage,
+                    run_id,
+                    args.full_checksum,
+                    args.mark_failed,
+                    config.logging.progress_every,
                 )
                 print(
                     f"Run {run_id}: {valid}/{total} documents are free of artifact inconsistencies"
@@ -167,6 +178,17 @@ def main(argv: list[str] | None = None) -> int:
                 for issue in issues:
                     print(f"ERROR {issue.document_id} {issue.kind}: {issue.reason}")
                 return 0 if not issues else 2
+            if args.command == "audit-quality":
+                run_id = _run_id(repository, args.run_id)
+                summary = audit_run(
+                    config, repository, storage, run_id, args.limit
+                )
+                print(
+                    f"Audited {summary.audited}: PASS {summary.passed}, "
+                    f"WARN {summary.warned}, EXCLUDE {summary.excluded}"
+                )
+                print(f"Report: {summary.report_path}")
+                return 0
             if args.command == "download":
                 good, bad = download.run(args.run_id, args.archive_name)
             elif args.command == "extract":

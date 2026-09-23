@@ -16,6 +16,7 @@ from sec_edgar_pipeline.models import RunStatus
 from sec_edgar_pipeline.operations import verify_run
 from sec_edgar_pipeline.sec_client import SecClient
 from sec_edgar_pipeline.storage import LocalStorageBackend
+from sec_edgar_pipeline.text_processing import PROFILE, TextProcessingService
 from sec_edgar_pipeline.validator import BASE_FORMS
 
 
@@ -61,6 +62,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     retry_parser = subparsers.add_parser("retry-failed", help="Retry incomplete filings")
     retry_parser.add_argument("--run-id", type=int)
+    process_parser = subparsers.add_parser(
+        "process-text", help="Extract normalized text from each primary filing document"
+    )
+    process_parser.add_argument("--run-id", type=int)
+    process_parser.add_argument("--workers", type=int)
+    process_parser.add_argument("--limit", type=int)
+    process_parser.add_argument("--retry-failed", action="store_true")
     return parser
 
 
@@ -115,7 +123,16 @@ def main(argv: list[str] | None = None) -> int:
             repository.initialize()
             if args.command == "stats":
                 run_id = _resolve_run_id(repository, args.run_id)
-                _print_stats(repository.detailed_stats(run_id), args.as_json)
+                stats = repository.detailed_stats(run_id)
+                stats["clean_text"] = repository.text_processing_counts(run_id, PROFILE)
+                _print_stats(stats, args.as_json)
+                if not args.as_json:
+                    clean = stats["clean_text"]
+                    print(
+                        "\nClean Text: "
+                        f"eligible={clean['eligible']}, successful={clean['successful']}, "
+                        f"failed={clean['failed']}, pending={clean['pending']}"
+                    )
                 return 0
 
             if args.command == "verify":
@@ -138,6 +155,19 @@ def main(argv: list[str] | None = None) -> int:
                 if report.marked_failed:
                     print(f"Marked {report.marked_failed} filings FAILED")
                 return 0 if report.valid else 2
+
+            if args.command == "process-text":
+                run_id = _resolve_run_id(repository, args.run_id)
+                good, bad = TextProcessingService(
+                    config, repository, storage, logger
+                ).run(
+                    run_id,
+                    workers=args.workers,
+                    limit=args.limit,
+                    retry_failed=args.retry_failed,
+                )
+                print(f"Completed: {good} successful, {bad} failed")
+                return 0 if bad == 0 else 2
 
             client = SecClient(config.sec, config.download)
             downloader = FilingDownloader(config, client, storage, logger)

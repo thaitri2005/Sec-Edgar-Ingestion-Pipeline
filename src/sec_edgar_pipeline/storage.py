@@ -49,7 +49,7 @@ class LocalStorageBackend:
         self._path_lock = threading.RLock()
 
     def ensure_layout(self) -> None:
-        for relative in ("raw", "metadata", "logs", "tmp"):
+        for relative in ("raw", "processed", "metadata", "logs", "tmp"):
             (self.root_directory / relative).mkdir(parents=True, exist_ok=True)
 
     def artifact_path(
@@ -67,6 +67,24 @@ class LocalStorageBackend:
             cik,
             str(filing_year),
             f"{accession_number}.{extension}",
+        )
+
+    def processed_text_path(
+        self,
+        profile: str,
+        base_form: str,
+        cik: str,
+        filing_year: int,
+        accession_number: str,
+    ) -> PurePosixPath:
+        return PurePosixPath(
+            "processed",
+            "text",
+            profile,
+            base_form,
+            cik,
+            str(filing_year),
+            f"{accession_number}.txt",
         )
 
     def _resolve(self, relative_path: PurePosixPath) -> Path:

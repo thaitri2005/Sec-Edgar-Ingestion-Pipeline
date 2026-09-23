@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from dataclasses import dataclass
 
 from vn_report_pipeline.metadata import MetadataRepository
@@ -21,12 +23,28 @@ def verify_run(
     run_id: int,
     full_checksum: bool = False,
     mark_failed: bool = False,
+    progress_every: int = 100,
 ) -> tuple[int, int, list[VerificationIssue]]:
+    logger = logging.getLogger("vn_report_pipeline")
+    started = time.monotonic()
+    last_progress = started
     documents = {row["document_id"]: row for row in repository.documents(run_id)}
     artifacts = repository.artifacts_for_run(run_id)
+    artifacts_by_document: dict[str, set[str]] = {}
+    for artifact in artifacts:
+        artifacts_by_document.setdefault(artifact["document_id"], set()).add(
+            artifact["kind"]
+        )
     issues: list[VerificationIssue] = []
     bad_documents: set[str] = set()
-    for artifact in artifacts:
+    artifact_failures = 0
+    logger.info(
+        "Verification started: %s artifacts across %s documents; full checksums %s",
+        f"{len(artifacts):,}",
+        f"{len(documents):,}",
+        "enabled" if full_checksum else "disabled",
+    )
+    for index, artifact in enumerate(artifacts, 1):
         document_id = artifact["document_id"]
         kind = artifact["kind"]
         try:
@@ -35,18 +53,14 @@ def verify_run(
                 raise ValueError("file is missing")
             if path.stat().st_size != int(artifact["file_size"]):
                 raise ValueError("file size differs from SQLite")
-            if (
-                full_checksum
-                and storage.checksum(artifact["local_path"]) != artifact["checksum"]
-            ):
+            checksum = (
+                storage.checksum(artifact["local_path"]) if full_checksum else None
+            )
+            if full_checksum and checksum != artifact["checksum"]:
                 raise ValueError("SHA-256 differs from SQLite")
             if kind == ArtifactKind.PDF:
                 validate_pdf(path, int(artifact["expected_size"]))
-                if (
-                    full_checksum
-                    and storage.checksum(artifact["local_path"])
-                    != artifact["expected_sha256"]
-                ):
+                if full_checksum and checksum != artifact["expected_sha256"]:
                     raise ValueError("PDF SHA-256 differs from source manifest")
             elif kind in {ArtifactKind.PAGES_NATIVE, ArtifactKind.PAGES_OCR}:
                 count = 0
@@ -64,7 +78,38 @@ def verify_run(
         except Exception as error:
             issues.append(VerificationIssue(document_id, str(kind), str(error)))
             bad_documents.add(document_id)
+            artifact_failures += 1
+            logger.error(
+                "Verification failed for %s %s: %s", document_id, kind, error
+            )
 
+        now = time.monotonic()
+        if (
+            index == 1
+            or index == len(artifacts)
+            or index % progress_every == 0
+            or now - last_progress >= 30
+        ):
+            elapsed = now - started
+            rate = index / elapsed if elapsed > 0 else 0.0
+            eta = (len(artifacts) - index) / rate if rate > 0 else 0.0
+            logger.info(
+                "Verification progress: %s/%s (%.1f%%), valid artifacts %s, "
+                "failed %s, %.2f artifacts/s, elapsed %s, ETA %s; last %s %s",
+                f"{index:,}",
+                f"{len(artifacts):,}",
+                100.0 * index / len(artifacts) if artifacts else 100.0,
+                f"{index - artifact_failures:,}",
+                f"{artifact_failures:,}",
+                rate,
+                _duration(elapsed),
+                _duration(eta),
+                kind,
+                document_id,
+            )
+            last_progress = now
+
+    logger.info("Artifact scan complete; checking successful-stage coverage")
     for document_id, row in documents.items():
         expected: list[str] = []
         if row["download_status"] == "SUCCESS":
@@ -75,11 +120,7 @@ def verify_run(
             expected.append(ArtifactKind.PAGES_OCR)
         if row["normalization_status"] == "SUCCESS":
             expected.append(ArtifactKind.TEXT)
-        existing = {
-            artifact["kind"]
-            for artifact in artifacts
-            if artifact["document_id"] == document_id
-        }
+        existing = artifacts_by_document.get(document_id, set())
         for kind in expected:
             if kind not in existing:
                 issues.append(
@@ -97,7 +138,15 @@ def verify_run(
                 _stage_for_kind(issue.kind),
                 f"Verification: {issue.reason}",
             )
-    return len(documents) - len(bad_documents), len(documents), issues
+    valid = len(documents) - len(bad_documents)
+    logger.info(
+        "Verification completed: %s/%s documents consistent, %s issues, elapsed %s",
+        f"{valid:,}",
+        f"{len(documents):,}",
+        f"{len(issues):,}",
+        _duration(time.monotonic() - started),
+    )
+    return valid, len(documents), issues
 
 
 def _stage_for_kind(kind: str) -> Stage:
@@ -107,3 +156,10 @@ def _stage_for_kind(kind: str) -> Stage:
         ArtifactKind.PAGES_OCR: Stage.OCR,
         ArtifactKind.TEXT: Stage.NORMALIZATION,
     }.get(kind, Stage.DOWNLOAD)
+
+
+def _duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}h {minutes:02d}m {secs:02d}s" if hours else f"{minutes}m {secs:02d}s"

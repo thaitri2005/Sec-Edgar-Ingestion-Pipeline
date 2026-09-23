@@ -25,7 +25,8 @@ selecting `10-K` includes both `10-K` and `10-K/A`. The actual form remains in
 SQLite, while both forms are stored under the base-form directory.
 
 The pipeline does not concatenate filings or create a separate merged metadata
-file. SQLite and the individual raw artifacts are the outputs.
+file. SQLite, individual raw artifacts, and versioned clean-text artifacts are
+the outputs.
 
 ## 2. Important terms
 
@@ -37,7 +38,8 @@ file. SQLite and the individual raw artifacts are the outputs.
 | Actual form | The filed type, including `/A` when the filing is an amendment. |
 | Filing year | The year in `filing_date`, which controls discovery and the storage path. |
 | Run | One form, year range, and CIK-selection fingerprint recorded in SQLite. |
-| Artifact | One tracked filing output: required `TXT` or conditionally available `HTML`. |
+| Raw artifact | Required complete-submission `TXT` or conditionally available primary `HTML`. |
+| Processed artifact | Versioned NLP-ready text created from the primary filing document. |
 | Batch | A stable group of discovered filings processed sequentially. |
 
 The `--start-year` and `--end-year` options filter by the year the filing was
@@ -81,10 +83,16 @@ Process batches sequentially
        Validate files and atomically store them
              |
              v
-       Commit artifact and filing status to SQLite
+       Commit raw artifact and filing status to SQLite
              |
              v
-       stats / verify / retry-failed
+       Verify raw artifacts
+             |
+             v
+       Select primary <DOCUMENT> and create clean-v1 TXT
+             |
+             v
+       Checkpoint processed artifact in SQLite
 ```
 
 ## 4. Startup and configuration
@@ -265,14 +273,12 @@ For each filing:
 The TXT artifact is intentionally preserved byte-for-byte as the complete SEC
 submission. It is the archival source for downstream NLP, but it is not clean
 report prose: it can contain the primary filing, exhibits, certifications,
-XBRL, XML, and other documents. NLP preparation must select the `<DOCUMENT>`
-whose `<TYPE>` matches the filing's actual form, take its `<TEXT>` content, and
-then perform HTML parsing and text normalization. Feeding the complete TXT
-directly to a model would mix the primary report with unrelated artifacts.
-
-The ingestion pipeline does not perform that NLP transformation. Keeping raw
-TXT immutable allows later preprocessing to be changed and reproduced without
-redownloading from SEC.
+XBRL, XML, and other documents. The implemented `process-text` stage selects
+the `<DOCUMENT>` whose `<TYPE>` matches the filing's actual form, takes its
+`<TEXT>` content, removes hidden inline-XBRL/HTML content and markup, and writes
+versioned UTF-8 text. Feeding the complete TXT directly to a model would mix the
+primary report with unrelated artifacts. Raw TXT remains immutable, so later
+profiles can be reproduced without redownloading from SEC.
 
 ### Important SEC URL rule
 
@@ -323,6 +329,8 @@ SEC_DATA/
 |   |-- 10-K/{cik}/{filing_year}/{accession}.htm
 |   |-- 10-Q/...
 |   `-- 8-K/...
+|-- processed/
+|   `-- text/clean-v1/{base_form}/{cik}/{filing_year}/{accession}.txt
 |-- metadata/
 |   `-- metadata.db
 |-- logs/
@@ -349,6 +357,7 @@ The database is `SEC_DATA/metadata/metadata.db`.
 | `runs` | Selection, configuration snapshot, lifecycle status, and timestamps. |
 | `run_targets` | Exact selected CIKs, or discovered matching CIKs in all-company mode. |
 | `run_filings` | Stable run membership, ordinal, and batch number. |
+| `processed_artifacts` | Profile, path, checksum, size, status, attempts, and error for derived clean text. |
 
 Filing statuses are:
 
@@ -389,6 +398,9 @@ retained when the other artifact fails, and later retries reuse the valid file.
 | `verify --full-checksum` | Also recalculate and compare SHA-256 checksums. Slower but strongest validation. |
 | `verify --mark-failed` | Mark filings with validation problems as failed. This changes SQLite state. |
 | `retry-failed [--run-id N]` | Reset failed records and process incomplete filings again. |
+| `process-text [--run-id N]` | Produce checkpointed `clean-v1` UTF-8 text from the primary filing document only. |
+| `process-text --limit N` | Run a bounded pilot; successful outputs are retained and skipped on restart. |
+| `process-text --retry-failed` | Reset and retry failed clean-text artifacts while retaining successful outputs. |
 
 Exit codes:
 
@@ -417,6 +429,9 @@ Use selected-company mode and one completed year:
 # 4. Verify metadata, content, sizes, and checksums
 .\.venv\Scripts\sec-edgar.exe --config configs\config.yaml verify `
   --run-id N --full-checksum
+
+# 5. Create NLP-ready primary-document text
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml process-text --run-id N
 ```
 
 This process was exercised live with Apple and Microsoft 2024 10-K filings on
@@ -443,6 +458,10 @@ For a large all-company run, separate discovery from downloading:
 # 5. Verify all files
 .\.venv\Scripts\sec-edgar.exe --config configs\config.yaml verify `
   --run-id N --full-checksum
+
+# 6. Create NLP-ready primary-document text
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml process-text `
+  --run-id N --workers 5
 ```
 
 Do not use `--new-run` merely to continue an interrupted selection. Resume the
@@ -454,8 +473,8 @@ existing run so successful artifacts and stable batch membership are preserved.
 
 1. Stop with Ctrl+C once and allow workers to finish or cancel safely.
 2. Inspect the run with `stats --run-id N`.
-3. Resume with `download --run-id N`, or repeat the identical original `run`
-   selection.
+3. Resume the interrupted stage: use `download --run-id N` for acquisition or
+   repeat `process-text --run-id N --workers 5` for clean text.
 4. Startup recovery changes stale `RUNNING` records to `PENDING`.
 5. Existing valid files are reused rather than downloaded again.
 
@@ -469,6 +488,20 @@ existing run so successful artifacts and stable batch membership are preserved.
 
 `download` processes `PENDING` and recovered `RUNNING` filings. It does not reset
 filings already marked `FAILED`; `retry-failed` performs that reset.
+
+### Clean-text processing has failures
+
+Repeating `process-text` resumes pending work and skips successful outputs. To
+reset only failed `clean-v1` rows and retry them:
+
+```powershell
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml process-text `
+  --run-id N --workers 5 --retry-failed
+```
+
+Raw TXT/HTML artifacts are not modified. Deterministic blank, stub, or
+image-only filings may remain explicit failures and should be reviewed rather
+than retried indefinitely.
 
 ### Verification finds corrupt or missing files
 
@@ -547,15 +580,17 @@ files are ignored by Git.
 | `metadata.py` | SQLite schema, transactions, status transitions, statistics, and run queries. |
 | `checkpoint.py` | Recovery of stale running records. |
 | `operations.py` | Read-only verification and explicit mark-failed repair action. |
+| `text_processing.py` | Primary-document selection, markup cleanup, versioned text output, and text-stage checkpoints. |
 | `logging_config.py` | Console and rotating JSON-lines logging. |
 | `models.py` | Status enums and immutable data-transfer records. |
 
 ## 18. Testing and production confidence
 
-The offline suite covers configuration, index parsing, amendment inclusion, CIK
-normalization, storage validation, SEC retry behavior, batching, duplicate
-avoidance, partial artifact reuse, interrupted-run recovery, and verification.
-It uses mocked SEC responses and temporary SQLite/storage directories.
+The 49-test offline suite covers configuration, index parsing, amendment
+inclusion, CIK normalization, storage validation, SEC retry behavior, batching,
+duplicate avoidance, partial artifact reuse, interrupted-run recovery,
+verification, malformed SGML handling, and clean-text checkpointing. It uses
+mocked responses and temporary SQLite/storage directories.
 
 The pipeline has completed the following large all-company downloads on the
 current workstation:
@@ -566,10 +601,12 @@ current workstation:
 | 4 | 10-Q, 2009–2025 | 375,990 | 375,989 | 1 | `PARTIAL` |
 | 6 | 8-K, 2018–2025 | 560,166 | 560,166 | 0 | `SUCCESS` |
 
-That is 1,085,312 successful filings out of 1,085,314 discovered. The two
-`PARTIAL` runs each retain one unresolved source edge case after retries; the
-successful artifacts remain usable. Treat a new form/range or a material
-pipeline change as a monitored production change:
+That is 1,085,312 successful acquisitions out of 1,085,314 discovered. Derived
+`clean-v1` output currently contains 149,154 run-2, 375,781 run-4, and 560,150
+run-6 documents. Run 2 has three reviewed non-text/stub clean-text failures;
+run 4 and run 6 still need a failed-only clean-text retry after the current
+parser fix. Successful artifacts remain usable. Treat a new form/range or a
+material pipeline change as a monitored production change:
 
 - inspect statistics after discovery;
 - monitor logs and disk consumption;
@@ -594,6 +631,7 @@ pipeline change as a monitored production change:
 
 - Confirm the run status and counts with `stats`.
 - Run `verify --full-checksum`.
+- Run or resume `process-text` when NLP-ready text is required.
 - Investigate errors before bulk retrying.
 - Use `verify --mark-failed` only when repair is intended.
 - Back up `metadata.db` after a major completed run.

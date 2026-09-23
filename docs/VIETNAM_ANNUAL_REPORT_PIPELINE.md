@@ -1,8 +1,14 @@
-# Vietnam Annual Report NLP Pipeline — Design and Operations Plan
+# Vietnam Annual Report NLP Pipeline Workflow and Operations Runbook
 
-> **Status:** Initial pipeline implemented and metadata catalog validated on 2026-09-13. The controlled 2006–2010 archive pilot is initialized and paused at a resumable handoff; the remaining production archives have not started.
+> **Status (2026-09-24):** Production run 1 has all 13,884 PDFs, 13,857
+> normalized text artifacts, full verification of 53,497 registered artifacts,
+> and a completed `quality-v1` audit. Twenty-seven source/processing exceptions
+> remain explicit in SQLite.
 
-This pipeline will acquire and prepare Vietnamese listed-company annual reports for reproducible NLP research. It is deliberately separate from the implemented SEC EDGAR pipeline because Vietnamese annual reports use tickers and source-record identifiers rather than CIKs and accession numbers, and because their primary archival format is PDF rather than TXT/HTML.
+This pipeline acquires and prepares Vietnamese listed-company annual reports for
+reproducible NLP research. It is separate from the SEC pipeline because these
+reports use tickers and source-record identifiers rather than CIKs and
+accessions, and their archival format is PDF rather than TXT/HTML.
 
 The initial research scope is fixed to report years **2008–2025**. Live HSX/HNX collection is out of scope for the first implementation.
 
@@ -10,7 +16,8 @@ For the implemented SEC workflow, see [PIPELINE_WORKFLOW.md](PIPELINE_WORKFLOW.m
 
 ## 1. Objective and outputs
 
-The pipeline will preserve original PDFs and create reproducible, NLP-ready text while keeping enough provenance to trace every derived page back to its source document.
+The pipeline preserves original PDFs and creates reproducible, NLP-ready text
+while retaining enough provenance to trace every derived page to its source.
 
 For each selected report, the expected outputs are:
 
@@ -20,7 +27,9 @@ For each selected report, the expected outputs are:
 4. Extraction and quality metadata in SQLite.
 5. Checksums for both source and derived artifacts.
 
-The pipeline will not extract standardized accounting values in its first version. The separate `vnfinancialdata` dataset may later be joined by ticker and report year, but it is not the source of the annual-report PDFs.
+The pipeline does not extract standardized accounting values. The separate
+`vnfinancialdata` dataset may later be joined by ticker and report year, but it
+is not the source of these annual-report PDFs.
 
 ## 2. Fixed source and scope
 
@@ -111,7 +120,7 @@ Extract native text page by page
                      Write TXT and quality/provenance metadata
                                       |
                                       v
-                        stats / verify / retry-failed
+                   verify / audit-quality / stats
 ```
 
 ## 5. Application interface
@@ -127,31 +136,42 @@ The companion package lives under `src/vn_report_pipeline/` and exposes a separa
 | `normalize --run-id N` | Create reproducible normalized TXT from page-level raw text. |
 | `stats --run-id N` | Report source, extraction, OCR, language, year, and quality counts. |
 | `verify --run-id N` | Verify SQLite metadata, file presence, PDF validity, and optional checksums. |
+| `audit-quality --run-id N` | Classify normalized text as `PASS`, `WARN`, or `EXCLUDE` without modifying artifacts. |
 | `retry-failed --run-id N --stage STAGE` | Retry failures only for download, extraction, OCR, or normalization. |
 | `run` | Execute the enabled stages in order; intended only after the pilot is validated. |
 
 Operational commands:
 
 ```powershell
-vn-reports --config configs/vn_reports.yaml catalog `
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml catalog `
   --start-year 2008 --end-year 2025
 
-vn-reports --config configs/vn_reports.yaml stats --run-id 1
-vn-reports --config configs/vn_reports.yaml download --run-id 1
-vn-reports --config configs/vn_reports.yaml extract --run-id 1
-vn-reports --config configs/vn_reports.yaml ocr --run-id 1
-vn-reports --config configs/vn_reports.yaml normalize --run-id 1
-vn-reports --config configs/vn_reports.yaml verify --run-id 1 --full-checksum
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml stats --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml download --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml extract --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml ocr --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml normalize --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml verify --run-id 1 --full-checksum
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml audit-quality --run-id 1
 ```
+
+The quality audit writes `VN_DATA/quality/quality-v1/run-N.jsonl` plus a compact
+summary JSON. It conservatively excludes only structural mismatches, pervasive
+severe layout corruption, binary/mojibake-like content, or extreme document
+anomalies. Ordinary sparse pages, tables, and localized OCR noise are warnings.
+`--limit N` is available for calibration; a later full run replaces that run's
+partial report.
 
 ### Progress logging
 
-Every long-running stage reports its pending-document total, the first completed
-document, and another progress line after `logging.progress_every` documents or
-30 seconds, whichever comes first. Progress lines include percentage, successful
-and failed counts, documents per second, elapsed time, ETA, and the most recently
-completed ticker, year, and document ID. Long native-extraction and OCR documents
-also emit page-level heartbeats. Individual failures are logged immediately.
+Every long-running stage, including `verify --full-checksum`, reports its work
+total, the first completed item, and another progress line after
+`logging.progress_every` items or 30 seconds, whichever comes first. Progress
+lines include percentage, successful and failed counts, throughput, elapsed
+time, ETA, and the most recently completed item. Long native-extraction and OCR
+documents also emit page-level heartbeats. Individual failures are logged
+immediately. Full verification calculates each artifact checksum once, including
+PDFs whose digest is compared with both SQLite and the source manifest.
 
 Console output is concise. Full structured context is written to
 `VN_DATA/logs/pipeline.jsonl` and can be followed from another PowerShell window:
@@ -209,13 +229,16 @@ relative to the configuration file, `../VN_DATA` becomes
 folder without mixing their databases or artifacts; do not relocate it to
 `D:\VN_DATA` or a `C:` path.
 
-Quality thresholds are starting values for the pilot, not permanent assumptions. They must be calibrated against manually reviewed Vietnamese reports before the full extraction run.
+Quality thresholds are versioned operating settings, not guarantees of research
+fitness. Validate them against a manually reviewed sample before defining a
+study''s inclusion rules.
 
 ## 7. Discovery and run membership
 
-`catalog` will use the Zenodo record metadata and `file_index_full.csv` rather than crawling stock-exchange pages.
+`catalog` uses the Zenodo record metadata and `file_index_full.csv` rather than
+crawling stock-exchange pages.
 
-It will:
+It performs these steps:
 
 1. Record the Zenodo record ID, DOI, dataset version, source URLs, and retrieval time.
 2. Verify the downloaded metadata files against the hashes published by Zenodo.
@@ -253,7 +276,9 @@ Archive success and PDF success are separate states. A valid archive may contain
 
 ### Native extraction first
 
-PyMuPDF should extract text independently for each page. The pipeline records page number, text, character count, extraction duration, and warnings. The raw extraction is immutable after it is committed under a versioned extraction profile.
+PyMuPDF extracts text independently for each page. The pipeline records page
+number, text, character count, extraction duration, and warnings. Raw extraction
+is immutable after it is committed under a versioned profile.
 
 Native extraction is accepted only after document-level and page-level quality checks. Useful signals include:
 
@@ -268,7 +293,9 @@ Native extraction is accepted only after document-level and page-level quality c
 
 OCR is expensive and must not run across the entire corpus by default. Pages with a usable native text layer are retained. Only empty or low-quality pages are rendered and OCRed using Vietnamese and English language models.
 
-The first implementation should use OCRmyPDF/Tesseract when the host dependencies are available. The engine is kept behind an interface so a later benchmark can substitute PaddleOCR or another model without changing document identity or raw PDFs.
+The implementation uses Tesseract with pinned Vietnamese and English language
+data. The engine is isolated behind the extraction layer so it can later be
+benchmarked or replaced without changing document identity or raw PDFs.
 
 OCR output never replaces native raw extraction silently. Each page stores its method, engine version, language configuration, and quality metrics.
 
@@ -347,6 +374,8 @@ D:\Seed Grant Project\VN_DATA\
 |   |-- pages/{profile}/{ticker}/{report_year}/{document_id}.jsonl
 |   |-- text/{profile}/{ticker}/{report_year}/{document_id}.txt
 |   `-- ocr-pdf/{profile}/{ticker}/{report_year}/{document_id}.pdf
+|-- quality/
+|   `-- quality-v1/{run-{id}.jsonl,run-{id}-summary.json}
 |-- metadata/
 |   `-- metadata.db
 |-- logs/
@@ -397,7 +426,23 @@ Verification has separate levels:
 5. **OCR:** every `NEEDS_OCR` page resolved or explicitly failed.
 6. **Normalization:** TXT provenance matches the expected extraction and normalization profiles.
 
-The final quality report should include counts by report year and ticker, plus:
+The integrity verifier checks registered files, metadata, structure, size, and
+optionally every checksum. It does not determine whether text is suitable for a
+particular study.
+
+`audit-quality` separately classifies normalized text:
+
+| Label | Meaning | Operator action |
+| --- | --- | --- |
+| `PASS` | No configured anomaly was detected. | Eligible for sampling, subject to normal research review. |
+| `WARN` | Sparse pages, tables, or localized OCR/layout noise. | Usually usable; inspect a stratified sample. |
+| `EXCLUDE` | Severe structural, binary-looking, or pervasive text corruption. | Review before excluding from analysis. |
+
+Run 1 produced 1,452 `PASS`, 11,041 `WARN`, and 1,364 `EXCLUDE` labels across
+13,857 normalized reports. Labels are screening aids, not edits: the PDF, page
+JSONL, normalized TXT, and SQLite stage statuses remain unchanged.
+
+Quality reporting can be analyzed by report year and ticker, plus:
 
 - native-only documents;
 - documents receiving partial or full OCR;
@@ -409,11 +454,14 @@ The final quality report should include counts by report year and ticker, plus:
 - unresolved extraction/OCR failures; and
 - documents listed by the source as needing review.
 
-Derived-text quality cannot be established by file presence alone. The pilot must include manual review of a stratified sample covering early scans, modern digital PDFs, Vietnamese reports, English reports, text-heavy documents, and graphics-heavy documents.
+Derived-text quality cannot be established by file presence alone. Any study
+must manually review a stratified sample covering early scans, modern digital
+PDFs, Vietnamese and English reports, text-heavy documents, and graphics-heavy
+documents.
 
 ## 14. Interruption and recovery
 
-The recovery behavior should mirror the SEC pipeline while remaining stage-aware:
+Recovery mirrors the SEC pipeline while remaining stage-aware:
 
 - Ctrl+C stops scheduling new work and lets active atomic operations settle.
 - Stale `RUNNING` stage rows return to `PENDING` on restart.
@@ -423,9 +471,9 @@ The recovery behavior should mirror the SEC pipeline while remaining stage-aware
 - `retry-failed --stage download` does not erase valid derived artifacts for other documents.
 - Changing an extraction profile creates new derived artifacts instead of overwriting an older reproducible corpus.
 
-## 15. Recommended pilot
+## 15. Pilot procedure for a new profile or dataset version
 
-Do not begin with all 134.7 GB. The pilot should:
+Before adopting a new extraction/OCR profile or dataset version:
 
 1. Download all small metadata and checksum files.
 2. Register the complete 2008–2025 selection and confirm the expected 13,884 records.
@@ -436,13 +484,13 @@ Do not begin with all 134.7 GB. The pilot should:
 7. OCR a representative low-quality subset.
 8. Verify page counts, checksums, Vietnamese characters, and TXT provenance.
 9. Estimate full-corpus CPU time and derived storage.
-10. Only then download and process all four archives.
+10. Approve the profile before applying it to the full corpus.
 
 Because Zenodo packages reports in multi-year ZIP archives, a pilot that needs arbitrary PDFs may still require downloading one complete archive. The 4.1 GB 2006–2010 archive is the lowest-risk end-to-end test; only its 2008–2010 members enter the selected run.
 
-## 16. Production procedure
+## 16. Production procedure and completed checkpoint
 
-After the pilot passes:
+For a new run, after the pilot passes:
 
 1. Back up the pilot metadata database and record the accepted extraction profile.
 2. Download the remaining required archives one at a time.
@@ -454,6 +502,12 @@ After the pilot passes:
 8. Normalize text with a pinned profile.
 9. Run full verification and retain the final statistics.
 10. Record the dataset DOI/version, code commit, configuration, extraction profile, and OCR versions with every downstream study.
+
+Production run 1 completed this sequence for dataset version `1.0.0`. It has
+13,884 verified PDFs, 13,857 normalized reports, and 53,497 verified registered
+artifacts. Its 27 explicit exceptions are 26 malformed source PDFs and one
+isolated native OCR worker crash. The completed quality report is stored under
+`VN_DATA/quality/quality-v1/`.
 
 ## 17. Explicitly deferred work
 

@@ -234,7 +234,9 @@ def test_extraction_does_not_repeat_non_pending_documents(
     assert service.extract(1) == (0, 0)
 
 
-def test_complete_pdf_to_normalized_text_pipeline(tmp_path: Path, caplog) -> None:
+def test_complete_pdf_to_normalized_text_pipeline(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
     caplog.set_level(logging.INFO, logger="vn_report_pipeline")
     config = _config(tmp_path)
     storage = LocalStorage(config.storage.root_directory)
@@ -305,10 +307,19 @@ def test_complete_pdf_to_normalized_text_pipeline(tmp_path: Path, caplog) -> Non
         )
         assert (normalized, failures) == (1, 0)
         assert repository.finish_run(run_id) == RunStatus.SUCCESS
+        checksum_calls: list[str] = []
+        original_checksum = storage.checksum
+
+        def tracked_checksum(relative_path, algorithm="sha256"):
+            checksum_calls.append(str(relative_path))
+            return original_checksum(relative_path, algorithm)
+
+        monkeypatch.setattr(storage, "checksum", tracked_checksum)
         valid, total, issues = verify_run(
-            repository, storage, run_id, full_checksum=True
+            repository, storage, run_id, full_checksum=True, progress_every=1
         )
         assert (valid, total, issues) == (1, 1, [])
+        assert len(checksum_calls) == 3
         text_artifact = repository.artifact(
             "ACB_2024_fixture", "TEXT", config.normalization.profile
         )
@@ -320,6 +331,8 @@ def test_complete_pdf_to_normalized_text_pipeline(tmp_path: Path, caplog) -> Non
         assert any("PDF extraction from" in message for message in messages)
         assert any("Extraction progress:" in message for message in messages)
         assert any("Normalization progress:" in message for message in messages)
+        assert any("Verification progress:" in message for message in messages)
+        assert any("Verification completed:" in message for message in messages)
         repository.connection.execute(
             "UPDATE documents SET extraction_status='NEEDS_OCR' WHERE document_id=?",
             ("ACB_2024_fixture",),

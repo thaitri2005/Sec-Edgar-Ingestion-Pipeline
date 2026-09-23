@@ -1,117 +1,88 @@
-# Data Ingestion Pipelines Implementation Plan
+# Data Pipeline Implementation Status
 
-Last updated: 2026-09-13
+Last updated: 2026-09-24
 
-## Project Status
+This file is the project-level status record. Use the [README](README.md) for
+commands, the [SEC runbook](docs/PIPELINE_WORKFLOW.md) for SEC internals, and
+the [Vietnam runbook](docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md) for PDF/OCR
+internals.
 
-| Pipeline | Scope | Status | Detailed documentation |
-| --- | --- | --- | --- |
-| SEC EDGAR | 10-K/10-Q for 2009–2025; 8-K for 2018–2025 | Implemented and operational | [SEC workflow](docs/PIPELINE_WORKFLOW.md) |
-| Vietnam annual reports | Historical reports for 2008–2025 | Implemented; catalog validated, production PDF download pending | [Vietnam implementation plan](docs/VIETNAM_IMPLEMENTATION_PLAN.md) |
+## Current state
 
-## SEC EDGAR Pipeline
+| Pipeline | Historical scope | Acquisition | NLP-ready output | State |
+| --- | --- | ---: | ---: | --- |
+| SEC 10-K, run 2 | 2009–2025 | 149,157 / 149,158 | 149,154 clean TXT | Operational |
+| SEC 10-Q, run 4 | 2009–2025 | 375,989 / 375,990 | 375,781 clean TXT | Retry 208 legacy-parser failures |
+| SEC 8-K, run 6 | 2018–2025 | 560,166 / 560,166 | 560,150 clean TXT | Retry 16 failures |
+| Vietnam, run 1 | 2008–2025 | 13,884 / 13,884 PDFs | 13,857 normalized TXT | Operational; review QA exclusions |
 
-## Summary
+The Vietnam integrity check passed all 53,497 registered artifacts. Its
+`quality-v1` audit classified 1,452 documents as `PASS`, 11,041 as `WARN`, and
+1,364 as `EXCLUDE`. These labels do not alter source or derived artifacts.
 
-- Replace the notebook workflow with a modular, installable Python application while leaving `Data_Collection_Method.ipynb` unchanged as reference only.
-- Preserve quarterly discovery, 10,000-filing chunks, three-worker parallelism, automatic batch iteration, and resumability.
-- Store raw TXT and, when available, primary HTML by form, CIK, year, and accession without concatenating raw files.
-- Use SQLite as the sole metadata and checkpoint source.
+## Delivered architecture
 
-## Application Interface
+Both pipelines provide:
 
-- Provide `run`, `discover`, `download`, `stats`, `verify`, and `retry-failed` CLI commands.
-- Accept `10-K`, `10-Q`, or `8-K`, automatically including the matching amendment form.
-- Support inclusive start and end years from CLI overrides or YAML defaults.
-- Support a deduplicated CIK CSV or explicit all-company discovery.
-- Require explicit non-interactive arguments for dedicated-server execution.
+- installable Python packages and separate command-line interfaces;
+- immutable source artifacts and versioned derived text;
+- SQLite-backed run membership, checkpoints, status, and provenance;
+- atomic writes, checksums, content validation, and structured JSONL logs;
+- bounded retries, interruption recovery, and failed-only retry; and
+- offline tests using temporary storage and mocked network responses.
 
-## Architecture and Data Flow
+The SEC pipeline discovers quarterly `master.idx` records, downloads complete
+submission TXT plus primary HTML when available, and extracts `clean-v1` text
+from only the primary filing document.
 
-- Use an installable package under `src/sec_edgar_pipeline/` with separate configuration, HTTP, discovery, downloading, storage, metadata, validation, checkpoint, logging, and CLI modules.
-- Stream and filter quarterly `master.idx` records, persist stable run order and batch numbers, then process every batch automatically.
-- Download complete submission TXT files, identify the primary filing document, and download the separately hosted HTML document when available.
-- Store files under `SEC_DATA/raw/{base_form}/{cik}/{filing_year}/{accession}.{txt,htm}` using atomic temporary files.
-- Isolate filesystem operations behind a storage backend protocol for future cloud implementations.
+The Vietnam pipeline catalogs a fixed Zenodo dataset, downloads and verifies
+archives/PDFs, performs native page extraction, selectively applies `vie+eng`
+OCR, normalizes page-ordered text, and produces non-destructive quality labels.
 
-## SQLite and Reliability
+The schemas and runtime roots remain separate because SEC filings use CIKs,
+accessions, and forms, while Vietnam reports use dataset records, tickers,
+years, and PDFs.
 
-- Store metadata in `SEC_DATA/metadata/metadata.db` using WAL mode, foreign keys, versioned schema setup, and indexes.
-- Maintain companies, filings, artifacts, runs, run targets, and run filings.
-- Use `PENDING`, `RUNNING`, `SUCCESS`, and `FAILED` statuses plus artifact-level `NOT_AVAILABLE`; filing success requires valid TXT and HTML that is either valid or legitimately unavailable.
-- Recover stale running work, preserve valid partial downloads, and retry only missing or invalid artifacts.
-- Apply thread-safe rate limiting, bounded retries, exponential backoff, atomic writes, SHA-256 checksums, and content validation.
-- Keep SQLite as the only checkpoint and metadata source; do not create batch CSV merge files.
+## Current workstation layout
 
-## Operations, Tests, and Deployment
+```text
+D:\Seed Grant Project\
+|-- SEC_DATA\   # SEC runtime data; ignored by Git
+|-- VN_DATA\    # Vietnam runtime data; ignored by Git
+|-- configs\
+|-- docs\
+`-- src\
+```
 
-- Provide operational statistics, read-only verification, explicit failure marking, and failed-only retry commands.
-- Log structured JSON lines to rotating files and concise progress to the console.
-- Add unit and integration tests using mocked HTTP and temporary storage only.
-- Add packaging, pinned dependencies, example configuration, Git exclusions, README instructions, and a Linux systemd example.
-- Keep runtime data, logs, private configuration, and SQLite files outside Git.
+Relative config paths resolve from the config file directory. The checked-in
+layout therefore keeps both large data roots on `D:` beside the repository.
 
-## Assumptions
+## Remaining work
 
-- CIK CSV runs process every unique CIK in the file; `--all-ciks` recreates broad notebook discovery.
-- The default start year is 2009 and the end year is configurable.
-- Amendment filings retain their actual form in metadata but share their base-form storage directory.
-- Existing notebook/cloud outputs are not imported in the initial implementation.
+### Immediate
 
-## Current Workstation Layout
+1. Retry SEC run 4 and run 6 clean-text failures with the corrected parser.
+2. Inspect a stratified sample of Vietnam `WARN` and `EXCLUDE` records.
+3. Decide and document research-specific inclusion rules; do not treat every
+   warning as an exclusion.
+4. Save database backups, config snapshots, code revision, and QA summaries
+   with each downstream study.
 
-- Treat `D:\Seed Grant Project` as the canonical base folder.
-- Resolve `configs/config.yaml` value `../SEC_DATA` to
-  `D:\Seed Grant Project\SEC_DATA`.
-- Resolve `configs/vn_reports.yaml` value `../VN_DATA` to
-  `D:\Seed Grant Project\VN_DATA`.
-- Keep both runtime roots ignored by Git while retaining them under the same
-  movable base folder as the code and documentation.
+### Deferred
 
-## Companion Pipeline: Vietnam Annual Reports
+- live HSX/HNX/UPCoM collection and post-2025 Vietnam updates;
+- table reconstruction and standardized accounting-value extraction;
+- translation, embeddings, and model-specific chunking;
+- cloud/object-storage or distributed execution; and
+- a combined SEC/Vietnam company-identity layer.
 
-This is a separate implementation, not an extension of the SEC database schema.
-It is exposed through the independent `vn-reports` CLI.
+## Acceptance and maintenance
 
-- Use version `1.0.0` of the Zenodo *Vietnam Listed Companies Annual Reports
-  PDF Dataset* (`10.5281/zenodo.20949551`) as the fixed historical source.
-- Select report years 2008–2025 inclusive: 13,884 expected PDFs contained in
-  four archives totaling approximately 134.7 GB.
-- Defer live HSX/HNX/UPCoM discovery and post-2025 updates.
-- Preserve original PDFs unchanged and create page-level JSONL plus
-  document-level UTF-8 TXT for NLP.
-- Extract native PDF text first and selectively OCR only empty or low-quality
-  pages with Vietnamese and English language support.
-- Use a separate `VN_DATA` root, SQLite database, configuration, package
-  namespace, and `vn-reports` CLI.
-- Track catalog, download, extraction, OCR, and normalization stages
-  independently so each stage can resume and retry without invalidating valid
-  upstream artifacts.
-- Pin dataset, code, extraction, OCR, and normalization versions for research
-  reproducibility.
+A stage is complete only when its output is accounted for as successful or as
+an explicit reviewed failure, no work remains silently pending, and verification
+reconciles SQLite with the filesystem.
 
-The implemented architecture, schema, storage layout, quality controls, and
-operating model are documented in
-[`docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md`](docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md).
-The ordered phases, checklists, dependencies, verification gates, pilot, and
-production acceptance criteria are maintained in
-[`docs/VIETNAM_IMPLEMENTATION_PLAN.md`](docs/VIETNAM_IMPLEMENTATION_PLAN.md).
-
-Current Vietnam milestone status: the package and complete stage workflow are
-implemented. Live run 1 cataloged exactly 13,884 documents across 1,391 tickers
-for 2008–2025, and all 13,884 source PDFs were downloaded and checksum-verified.
-Native extraction produced usable page artifacts for 13,858 reports; 26 malformed
-source PDFs are recorded as permanent extraction failures. Selective `vie+eng`
-OCR is now in bounded corpus calibration. A scanned 29-page production report
-completed with 36,748 extracted characters and one sparse-page quality warning.
-Native OCR is isolated per document so a PyMuPDF/Tesseract process crash is
-recorded against one report while the parent continues the production run.
-
-## Plan Maintenance
-
-- Update this project-level status whenever a pipeline or major milestone moves
-  between planned, in-progress, operational, or deferred states.
-- Maintain detailed phase status in the pipeline-specific implementation plan.
-- Update workflow documentation and operator instructions in the same commit as
-  behavior, configuration, schema, storage, or command changes.
-- Do not mark work complete until its documented verification gate passes.
+When behavior changes, update the README command path, the relevant runbook,
+this status file, and automated tests in the same commit. The detailed Vietnam
+phase history and acceptance gates are in
+[docs/VIETNAM_IMPLEMENTATION_PLAN.md](docs/VIETNAM_IMPLEMENTATION_PLAN.md).

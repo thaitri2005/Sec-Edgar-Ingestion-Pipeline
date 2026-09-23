@@ -17,7 +17,7 @@ from sec_edgar_pipeline.models import (
 )
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def utc_now() -> str:
@@ -123,6 +123,18 @@ class MetadataRepository:
                 UNIQUE (run_id, ordinal)
             );
 
+            CREATE TABLE IF NOT EXISTS processed_artifacts (
+                accession_number TEXT NOT NULL REFERENCES filings(accession_number) ON DELETE CASCADE,
+                profile TEXT NOT NULL,
+                local_path TEXT,
+                file_size INTEGER,
+                checksum TEXT,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                updated_at TEXT NOT NULL,
+                last_error TEXT,
+                PRIMARY KEY (accession_number, profile)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_filings_cik ON filings(cik);
             CREATE INDEX IF NOT EXISTS idx_filings_base_form ON filings(base_form);
             CREATE INDEX IF NOT EXISTS idx_filings_type ON filings(filing_type);
@@ -132,6 +144,7 @@ class MetadataRepository:
             CREATE INDEX IF NOT EXISTS idx_artifacts_status ON artifacts(status);
             CREATE INDEX IF NOT EXISTS idx_runs_fingerprint ON runs(selection_fingerprint, status);
             CREATE INDEX IF NOT EXISTS idx_run_filings_batch ON run_filings(run_id, batch_number, ordinal);
+            CREATE INDEX IF NOT EXISTS idx_processed_artifacts_status ON processed_artifacts(profile, status);
             """
         )
         row = self.connection.execute("SELECT version FROM schema_version").fetchone()
@@ -139,11 +152,128 @@ class MetadataRepository:
             self.connection.execute(
                 "INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,)
             )
+        elif row["version"] == 1:
+            self.connection.execute(
+                "UPDATE schema_version SET version = ?", (SCHEMA_VERSION,)
+            )
         elif row["version"] != SCHEMA_VERSION:
             raise RuntimeError(
                 f"Unsupported metadata schema {row['version']}; expected {SCHEMA_VERSION}"
             )
         self.connection.commit()
+
+    def text_processing_items(
+        self, run_id: int, profile: str, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        limit_clause = " LIMIT ?" if limit is not None else ""
+        params: list[Any] = [profile, run_id]
+        if limit is not None:
+            params.append(limit)
+        rows = self.connection.execute(
+            f"""
+            SELECT f.accession_number,f.cik,f.base_form,f.filing_type,
+                   f.filing_date,f.report_date,rf.ordinal,
+                   source.local_path AS source_path,
+                   processed.status AS processed_status
+            FROM run_filings rf
+            JOIN filings f ON f.accession_number=rf.accession_number
+            JOIN artifacts source ON source.accession_number=f.accession_number
+                AND source.kind='TXT' AND source.status='SUCCESS'
+            LEFT JOIN processed_artifacts processed
+                ON processed.accession_number=f.accession_number
+                AND processed.profile=?
+            WHERE rf.run_id=? AND f.status='SUCCESS'
+              AND COALESCE(processed.status,'PENDING') IN ('PENDING','RUNNING')
+            ORDER BY rf.ordinal{limit_clause}
+            """,
+            params,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def reset_failed_text_processing(self, run_id: int, profile: str) -> int:
+        cursor = self.connection.execute(
+            """
+            UPDATE processed_artifacts SET status='PENDING',updated_at=?,last_error=NULL
+            WHERE profile=? AND status='FAILED' AND accession_number IN (
+                SELECT accession_number FROM run_filings WHERE run_id=?
+            )
+            """,
+            (utc_now(), profile, run_id),
+        )
+        self.connection.commit()
+        return cursor.rowcount
+
+    def mark_text_processing_running(
+        self, accession_numbers: Sequence[str], profile: str
+    ) -> None:
+        if not accession_numbers:
+            return
+        now = utc_now()
+        with self.connection:
+            self.connection.executemany(
+                """
+                INSERT INTO processed_artifacts(
+                    accession_number,profile,status,updated_at
+                ) VALUES(?,?,?,?)
+                ON CONFLICT(accession_number,profile) DO UPDATE SET
+                    status=excluded.status,updated_at=excluded.updated_at,last_error=NULL
+                """,
+                (
+                    (accession, profile, Status.RUNNING, now)
+                    for accession in accession_numbers
+                ),
+            )
+
+    def save_text_processing_result(
+        self,
+        accession_number: str,
+        profile: str,
+        status: Status,
+        local_path: str | None = None,
+        file_size: int | None = None,
+        checksum: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO processed_artifacts(
+                accession_number,profile,local_path,file_size,checksum,status,
+                updated_at,last_error
+            ) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(accession_number,profile) DO UPDATE SET
+                local_path=excluded.local_path,file_size=excluded.file_size,
+                checksum=excluded.checksum,status=excluded.status,
+                updated_at=excluded.updated_at,last_error=excluded.last_error
+            """,
+            (
+                accession_number,
+                profile,
+                local_path,
+                file_size,
+                checksum,
+                status,
+                utc_now(),
+                error,
+            ),
+        )
+        self.connection.commit()
+
+    def text_processing_counts(self, run_id: int, profile: str) -> dict[str, int]:
+        row = self.connection.execute(
+            """
+            SELECT COUNT(*) AS eligible,
+                   SUM(COALESCE(p.status,'PENDING')='SUCCESS') AS successful,
+                   SUM(COALESCE(p.status,'PENDING')='FAILED') AS failed,
+                   SUM(COALESCE(p.status,'PENDING') IN ('PENDING','RUNNING')) AS pending
+            FROM run_filings rf
+            JOIN filings f USING(accession_number)
+            LEFT JOIN processed_artifacts p ON p.accession_number=f.accession_number
+                AND p.profile=?
+            WHERE rf.run_id=? AND f.status='SUCCESS'
+            """,
+            (profile, run_id),
+        ).fetchone()
+        return {key: int(row[key] or 0) for key in row.keys()}
 
     def create_run(
         self,

@@ -1,270 +1,209 @@
-# SEC EDGAR Local Ingestion Pipeline
+# Corporate Disclosure Data Pipelines
 
-Fault-tolerant local acquisition of SEC EDGAR `10-K`, `10-Q`, and `8-K` filings. Selecting a base form automatically includes its amendment form (`/A`). The pipeline stores the complete submission TXT and the separately hosted primary HTML document when SEC provides one. Legitimately unavailable primary HTML is recorded explicitly rather than treated as a failed filing.
+Two resumable local pipelines collect and prepare corporate disclosures for NLP:
 
-The original `Data_Collection_Method.ipynb` remains a reference and is not used at runtime.
+| Pipeline | Command | Source | Historical scope | Main outputs |
+| --- | --- | --- | --- | --- |
+| SEC EDGAR | `sec-edgar` | SEC quarterly indexes and filing archives | 10-K/10-Q: 2009–2025; 8-K: 2018–2025 | Immutable submission TXT/HTML and cleaned primary-document TXT |
+| Vietnam annual reports | `vn-reports` | Zenodo dataset `20949551`, version `1.0.0` | 2008–2025 | Immutable PDF, page JSONL, OCR output, normalized TXT, and quality labels |
 
-For the complete implemented data flow, status model, production procedure,
-recovery playbooks, and maintenance checklist, see
-[`docs/PIPELINE_WORKFLOW.md`](docs/PIPELINE_WORKFLOW.md).
+Both pipelines use SQLite checkpoints, atomic writes, structured logs, retries,
+and restart-safe commands. Runtime data stays outside Git.
 
-## Vietnam Annual Reports
+## Start here
 
-A separate companion pipeline is implemented for Vietnamese listed-company
-annual reports used in NLP research. Its fixed initial scope is report years
-`2008–2025`, using version `1.0.0` of the Zenodo *Vietnam Listed Companies
-Annual Reports PDF Dataset* (`13,884` selected PDFs). Live HSX/HNX collection is
-explicitly deferred.
+- SEC workflow, recovery, schema, and operational detail:
+  [docs/PIPELINE_WORKFLOW.md](docs/PIPELINE_WORKFLOW.md)
+- Vietnam workflow, OCR, quality rules, and storage detail:
+  [docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md](docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md)
+- Current milestones and remaining work:
+  [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
+- Detailed Vietnam engineering plan:
+  [docs/VIETNAM_IMPLEMENTATION_PLAN.md](docs/VIETNAM_IMPLEMENTATION_PLAN.md)
 
-The Vietnamese pipeline preserves immutable source PDFs and creates
-page-level JSONL plus document-level UTF-8 TXT. It will use a separate `VN_DATA`
-root and SQLite database because ticker/source-record identity, PDF processing,
-OCR, and stage-level recovery do not fit the SEC accession-based schema.
-
-The CLI, SQLite catalog, verified/resumable archive download, safe PDF
-extraction, native page extraction, selective `vie+eng` OCR, normalization,
-statistics, verification, and failed-stage retry are implemented. The live
-metadata-only catalog completed with 13,884 documents and 1,391 tickers; the
-production archive download is complete, with all 13,884 PDFs checksum-verified.
-Native extraction produced usable page artifacts for 13,858 reports; 26 malformed
-source PDFs remain explicit failures. Selective OCR is in bounded production
-calibration before the full OCR stage. See
-[`docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md`](docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md)
-for the workflow, storage layout, schema, extraction strategy, pilot,
-and production procedure. Track the ordered engineering phases and acceptance
-gates in
-[`docs/VIETNAM_IMPLEMENTATION_PLAN.md`](docs/VIETNAM_IMPLEMENTATION_PLAN.md).
-
-Use the Vietnam pipeline independently from `sec-edgar`:
+Commands below assume the current Windows project location:
 
 ```powershell
-# Check PDF/OCR prerequisites
-.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml doctor --require-ocr
-
-# Metadata-only discovery; safe to rerun and does not download large archives
-.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml catalog `
-  --start-year 2008 --end-year 2025
-
-# Inspect the cataloged run
-.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml stats --run-id 1
+cd "D:\Seed Grant Project"
 ```
 
-Do not start the full `download` command as a quick test: it selects four
-archives totaling about 134.8 GB. The controlled first pilot is the 4.1 GB
-archive:
+Activation is optional. Calling the executables inside `.venv` directly avoids
+PowerShell execution-policy problems.
 
-```powershell
-.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml download `
-  --run-id 1 --archive-name vn_bctn_2006_2010.zip
-```
-
-Extraction, OCR, PDF unpacking, and normalization now report percentage,
-success/failure totals, throughput, elapsed time, ETA, and the current document.
-Slow PDF/OCR work emits a page-level heartbeat. Follow the structured log from a
-second PowerShell window with:
-
-```powershell
-Get-Content .\VN_DATA\logs\pipeline.jsonl -Tail 20 -Wait
-```
-
-## Current Windows Workspace
-
-The canonical project location on the current workstation is:
-
-```text
-D:\Seed Grant Project\
-|-- SEC_DATA\    # implemented SEC runtime data
-|-- VN_DATA\     # implemented Vietnam runtime data and metadata
-|-- configs\
-|-- docs\
-`-- src\
-```
-
-Both data roots remain under the base folder but outside version control. With
-configuration files under `D:\Seed Grant Project\configs`, the relative values
-`../SEC_DATA` and `../VN_DATA` resolve to the two paths shown above. Keeping the
-configuration relative preserves the layout if the whole base folder is moved
-again.
-
-## Features
-
-- Quarterly `master.idx` discovery with inclusive year filtering.
-- Optional CIK CSV targeting or explicit all-company discovery.
-- Automatic 10,000-filing batches with three parallel workers by default.
-- SQLite metadata, checkpoints, stable batch membership, and crash recovery.
-- Atomic writes, SHA-256 checksums, retries, global SEC rate limiting, and validation.
-- Local storage abstraction designed for future cloud backends.
-- Structured JSON-lines logs and operational `stats`, `verify`, and `retry-failed` commands.
-
-## Installation
+## Install on a new machine
 
 Python 3.11 or newer is required.
 
 ```powershell
-git clone <repository-url>
+git clone https://github.com/thaitri2005/Sec-Edgar-Ingestion-Pipeline.git
 cd Sec-Edgar-Ingestion-Pipeline
 python -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e .
-Copy-Item configs/config.example.yaml configs/config.yaml
-Copy-Item configs/ciks.example.csv configs/ciks.csv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+Copy-Item configs\config.example.yaml configs\config.yaml
+Copy-Item configs\vn_reports.example.yaml configs\vn_reports.yaml
 ```
 
-Linux activation uses `source .venv/bin/activate`. Keep personal configuration, CIK lists, logs, data, and SQLite files outside Git.
-
-## Configuration
-
-Edit `configs/config.yaml`:
+Before SEC access, set a real contact in `configs/config.yaml`:
 
 ```yaml
-storage:
-  root_directory: ../SEC_DATA
-
-download:
-  max_workers: 3
-  batch_size: 10000
-  retry_limit: 5
-  request_delay_seconds: 0.35
-  request_timeout_seconds: 60
-  backoff_base_seconds: 2.0
-  checksum_algorithm: sha256
-
-discovery:
-  start_year: 2009
-  end_year: null
-  cik_file: ciks.csv
-  all_ciks: false
-
 sec:
   user_agent: "Research Organization contact@example.com"
 ```
 
-Relative paths are resolved from the configuration file directory. `SEC_USER_AGENT` overrides the YAML user agent and is recommended for server deployment. The program rejects request delays below 0.1 seconds so the process cannot exceed the SEC's published ten-request-per-second ceiling.
+The current configs place runtime data beside the repository:
 
-The checked-in example and code defaults use three workers with a 0.35-second
-global request interval. The current private workstation configuration uses five
-workers and a 0.20-second global interval. Worker count does not create a
-separate rate limit per worker; every worker shares the same limiter.
-
-The CIK CSV must contain a `cik` header. CIKs are validated, zero-padded to ten digits, and deduplicated before discovery.
-
-## Commands
-
-Run discovery and every download batch automatically:
-
-```powershell
-sec-edgar --config configs/config.yaml run --form 10-K --start-year 2009 --end-year 2025 --cik-file configs/ciks.csv
+```text
+D:\Seed Grant Project\SEC_DATA
+D:\Seed Grant Project\VN_DATA
 ```
 
-If `--form` is omitted in an interactive terminal, choose `10-K`, `10-Q`, or `8-K` from a prompt. Non-interactive runs must provide it explicitly.
+## Pull SEC data
 
-Use all companies matching the selected form and years:
-
-```powershell
-sec-edgar --config configs/config.yaml run --form 8-K --start-year 2020 --end-year 2025 --all-ciks
-```
-
-Separate discovery and downloading for easier debugging:
+Use `discover` first so the size can be reviewed before downloading. `--all-ciks`
+means every company found in the selected SEC indexes. Alternatively, provide a
+CSV with a `cik` column using `--cik-file`.
 
 ```powershell
-sec-edgar --config configs/config.yaml discover --form 10-Q --start-year 2022 --end-year 2025 --cik-file configs/ciks.csv
-sec-edgar --config configs/config.yaml download --run-id 1
+# 1. Discover; the command prints a run ID
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml discover `
+  --form 10-K --start-year 2009 --end-year 2025 --all-ciks
+
+# 2. Review the run before downloading
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml stats --run-id RUN_ID
+
+# 3. Download all pending filings
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml download --run-id RUN_ID
+
+# 4. Verify archival files
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml verify `
+  --run-id RUN_ID --full-checksum
+
+# 5. Create NLP text from only the primary filing document
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml process-text `
+  --run-id RUN_ID --workers 5
 ```
 
-Operational commands default to the latest run when `--run-id` is omitted:
+Repeat the same `download` or `process-text` command after `Ctrl+C`, a restart,
+or a power loss. Successful work is skipped. Retry explicit failures with:
 
 ```powershell
-sec-edgar --config configs/config.yaml stats --run-id 1
-sec-edgar --config configs/config.yaml stats --run-id 1 --json
-sec-edgar --config configs/config.yaml verify --run-id 1
-sec-edgar --config configs/config.yaml verify --run-id 1 --full-checksum
-sec-edgar --config configs/config.yaml verify --run-id 1 --mark-failed
-sec-edgar --config configs/config.yaml retry-failed --run-id 1
+# Acquisition failures
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml retry-failed --run-id RUN_ID
+
+# Clean-text failures
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml process-text `
+  --run-id RUN_ID --workers 5 --retry-failed
 ```
 
-`verify` is read-only unless `--mark-failed` is supplied. Marking failures allows `retry-failed` to redownload only missing or invalid artifacts.
+Selecting `10-K`, `10-Q`, or `8-K` automatically includes the corresponding
+`/A` amendments. Use `--limit N` with `process-text` for a small pilot.
 
-## Resume Behavior
+## Pull Vietnam annual reports
 
-The selection of form, year range, and normalized CIK list produces a stable fingerprint. Repeating the same `run` command resumes the latest unfinished matching run. Use `--new-run` only when a separate run record is intentional.
+The historical source is fixed at 13,884 PDFs. Its four archives total about
+134.7 GB. Cataloging is metadata-only; `download` transfers the archives.
 
-SQLite is updated after every filing. On restart, stale `RUNNING` rows return to `PENDING`. Existing files are validated and reconciled, so successfully downloaded TXT or HTML artifacts are not downloaded again.
+```powershell
+# 1. Check PDF and Vietnamese/English OCR prerequisites
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml doctor --require-ocr
 
-## Storage Layout
+# 2. Catalog the fixed dataset; the command prints a run ID
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml catalog `
+  --start-year 2008 --end-year 2025
+
+# 3. Pull PDFs and run each processing stage
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml download --run-id RUN_ID
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml extract --run-id RUN_ID
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml ocr --run-id RUN_ID
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml normalize --run-id RUN_ID
+
+# 4. Verify integrity and classify normalized-text quality
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml verify `
+  --run-id RUN_ID --full-checksum
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml audit-quality --run-id RUN_ID
+```
+
+Every stage is restart-safe. To retry only one failed stage:
+
+```powershell
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml retry-failed `
+  --run-id RUN_ID --stage ocr
+```
+
+Valid stages are `download`, `extraction`, `ocr`, and `normalization`.
+
+## Check progress
+
+```powershell
+# Human-readable status
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml stats --run-id RUN_ID
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml stats --run-id RUN_ID
+
+# Follow logs from another PowerShell window
+Get-Content .\SEC_DATA\logs\pipeline.jsonl -Tail 20 -Wait
+Get-Content .\VN_DATA\logs\pipeline.jsonl -Tail 20 -Wait
+```
+
+Long stages report percentage, throughput, elapsed time, ETA, and the most
+recent item. `stats` can be slower on the large SEC SQLite database.
+
+## Find the data
 
 ```text
 SEC_DATA/
-├── raw/
-│   ├── 10-K/0000320193/2024/{accession}.txt
-│   ├── 10-K/0000320193/2024/{accession}.htm
-│   ├── 10-Q/
-│   └── 8-K/
-├── metadata/metadata.db
-├── logs/pipeline.jsonl
-└── tmp/
+|-- raw/{10-K,10-Q,8-K}/{cik}/{year}/{accession}.{txt,htm}
+|-- processed/text/clean-v1/{form}/{cik}/{year}/{accession}.txt
+|-- metadata/metadata.db
+`-- logs/pipeline.jsonl
+
+VN_DATA/
+|-- raw/annual-reports/{ticker}/{year}/{document_id}.pdf
+|-- processed/pages/native-v1/{ticker}/{year}/{document_id}.jsonl
+|-- processed/pages/ocr-v1/{ticker}/{year}/{document_id}.jsonl
+|-- processed/text/normalize-v1/{ticker}/{year}/{document_id}.txt
+|-- quality/quality-v1/run-{id}.jsonl
+|-- metadata/metadata.db
+`-- logs/pipeline.jsonl
 ```
 
-Amendments retain their actual form in SQLite but use the matching base-form directory. Batches never affect raw file paths, and raw filings are never concatenated.
+SEC raw TXT is the complete archival submission and can include exhibits and
+markup. Use `processed/text/clean-v1` for ordinary NLP. Vietnam normalized TXT
+preserves `<<<PAGE N>>>` boundaries.
 
-## SQLite Metadata
+Vietnam quality labels are screening aids:
 
-SQLite is the source of truth. The main tables are `companies`, `filings`, `artifacts`, `runs`, `run_targets`, and `run_filings`.
+- `PASS`: no configured warning detected;
+- `WARN`: usable but contains sparse pages, tables, or localized OCR/layout noise;
+- `EXCLUDE`: severe structural or text corruption; review before removing it
+  from a research sample.
 
-```sql
-SELECT *
-FROM filings
-WHERE cik = '0000320193'
-  AND base_form = '10-K'
-  AND substr(filing_date, 1, 4) BETWEEN '2015' AND '2020';
+## Current production checkpoint
 
-SELECT * FROM filings WHERE status = 'FAILED';
+| Corpus | Acquisition | Derived text |
+| --- | --- | --- |
+| SEC 10-K, run 2 | 149,157/149,158 acquired | 149,154 clean; 3 irrecoverable non-text/stub filings |
+| SEC 10-Q, run 4 | 375,989/375,990 acquired | 375,781 clean; 208 legacy-parser failures awaiting retry |
+| SEC 8-K, run 6 | 560,166/560,166 acquired | 560,150 clean; 16 failures awaiting retry |
+| Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | 13,857 normalized; QA: 1,452 PASS, 11,041 WARN, 1,364 EXCLUDE |
 
-SELECT filing_type, COUNT(*)
-FROM filings
-GROUP BY filing_type;
+The three remaining run-2 clean-text failures are one blank filing, one stub,
+and one image-only filing. The Vietnam run remains `PARTIAL` because 26 source
+PDFs are malformed and one isolated OCR worker crashed; those failures are
+recorded rather than silently omitted.
 
-SELECT f.accession_number, a.kind, a.local_path, a.file_size, a.checksum
-FROM filings AS f
-JOIN artifacts AS a USING (accession_number)
-WHERE f.accession_number = '0000320193-24-000123';
-```
+## Safety and maintenance
 
-Filing status becomes `SUCCESS` when TXT validates and HTML either validates or
-is legitimately `NOT_AVAILABLE`. HTML receives `NOT_AVAILABLE` for text-only
-primary documents and for a separately referenced primary HTML file that SEC
-returns as HTTP 404. Valid partial artifacts are preserved across retries.
+- Raw SEC submissions and Vietnam PDFs are immutable inputs.
+- SQLite is the checkpoint and provenance source of truth.
+- Back up each `metadata.db` before schema/code upgrades.
+- Do not delete `.part` files or edit statuses while a command is active.
+- Automated SEC access must identify the operator and follow
+  [SEC developer and fair-access guidance](https://www.sec.gov/about/developer-resources).
 
-## Logging
-
-Console logs show concise progress. `SEC_DATA/logs/pipeline.jsonl` contains rotating structured records with run ID, batch ID, accession, CIK, attempts, duration, status, and error context. No operational code uses notebook-style `print` logging.
-
-## Dedicated Server Deployment
-
-1. Clone the repository to `/opt/sec-edgar-ingestion`.
-2. Create a virtual environment and run `pip install -e .`.
-3. Put configuration and CIK files under `/etc/sec-edgar/`.
-4. Put the data root on the dedicated storage volume.
-5. Adapt `deploy/sec-edgar.service.example`, copy it to `/etc/systemd/system/sec-edgar.service`, and run:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now sec-edgar.service
-sudo systemctl status sec-edgar.service
-```
-
-Create separate services for forms that should run independently. The service must use explicit form, years, and CIK mode because it has no interactive terminal. `SIGTERM` stops scheduling new work and leaves resumable SQLite state.
-
-For Git-based upgrades, stop the service, back up `metadata.db`, pull the reviewed revision, reinstall the package, run tests, and restart the service. Runtime data remains outside the repository.
-
-## Development
+Run the test suite after changes:
 
 ```powershell
-python -m pip install -e ".[dev]"
-python -m pytest
-python -m compileall -q src
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m compileall -q src
 ```
-
-Tests use mocked SEC responses and temporary storage; the default suite never contacts SEC EDGAR.
-
-Automated access must identify the operator and comply with the [SEC developer and fair-access guidance](https://www.sec.gov/about/developer-resources).

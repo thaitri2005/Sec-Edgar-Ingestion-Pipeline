@@ -62,6 +62,12 @@ class LocalStorage:
             "processed", "text", profile, ticker, str(year), f"{document_id}.txt"
         )
 
+    def quality_report_path(self, profile: str, run_id: int) -> PurePosixPath:
+        return PurePosixPath("quality", profile, f"run-{run_id}.jsonl")
+
+    def quality_summary_path(self, profile: str, run_id: int) -> PurePosixPath:
+        return PurePosixPath("quality", profile, f"run-{run_id}-summary.json")
+
     def write_atomic(
         self,
         relative: PurePosixPath | str,
