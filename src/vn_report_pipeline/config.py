@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +40,7 @@ class DownloadConfig:
 class ExtractionConfig:
     max_workers: int = 4
     native_engine: str = "pymupdf"
-    native_profile: str = "native-v1"
+    native_profile: str = "native-v2"
     minimum_characters_per_page: int = 100
     minimum_document_text_coverage: float = 0.70
 
@@ -50,17 +50,49 @@ class OcrConfig:
     enabled: bool = True
     engine: str = "tesseract"
     languages: tuple[str, ...] = ("vie", "eng")
-    profile: str = "ocr-v1"
+    profile: str = "ocr-v2"
     dpi: int = 200
     tessdata: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class NormalizationConfig:
-    profile: str = "normalize-v1"
+    profile: str = "normalize-v2"
     unicode_form: str = "NFC"
     remove_repeated_headers_footers: bool = True
     repair_line_wrap_hyphenation: bool = True
+    split_glued_syllables: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class VlmOcrConfig:
+    """Text build v3: native text where valid, legacy fonts transcoded, and
+    layout-aware PaddleOCR-VL (served by vLLM in Docker) everywhere else."""
+
+    profile: str = "text-v3"
+    server_url: str = "http://127.0.0.1:8765/v1"
+    served_model_name: str = "ocr"
+    model: str = "PaddlePaddle/PaddleOCR-VL-1.6"
+    model_revision: str = "132c45f52c0a26ed5a6b2f6bd8e3985794cc27dd"
+    layout_model: str = "PaddlePaddle/PP-DocLayoutV3_safetensors"
+    layout_revision: str = "e4f489dc536556fc1be02b973ba06756e0d4a2ac"
+    orientation_model: str = "PaddlePaddle/PP-LCNet_x1_0_doc_ori_safetensors"
+    orientation_revision: str = "b2716954d2e321dd4436400b37584fab641027ab"
+    docker_image: str = "vllm/vllm-openai:v0.32.0-cu129"
+    container_name: str = "vn-ocr-vllm"
+    host_port: int = 8765
+    gpu_memory_utilization: float = 0.80
+    max_num_seqs: int = 128
+    dpi: int = 200
+    max_page_pixels: int = 16_000_000
+    documents_in_flight: int = 3
+    pages_per_chunk: int = 8
+    region_concurrency: int = 96
+    max_attempts: int = 3
+    # A native page is kept when it has this many non-space characters and at
+    # least this share of its scored tokens are valid Vietnamese syllables.
+    native_min_characters: int = 100
+    native_min_validity: float = 0.90
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +113,7 @@ class AppConfig:
     ocr: OcrConfig
     normalization: NormalizationConfig
     logging: LoggingConfig
+    vlm_ocr: VlmOcrConfig = field(default_factory=VlmOcrConfig)
 
     @property
     def database_path(self) -> Path:
@@ -122,6 +155,14 @@ def load_config(path: str | Path) -> AppConfig:
     ocr = _mapping(raw.get("ocr"), "ocr")
     normalization = _mapping(raw.get("normalization"), "normalization")
     logging = _mapping(raw.get("logging"), "logging")
+    vlm_ocr = _mapping(raw.get("vlm_ocr"), "vlm_ocr")
+    known = {item.name: item for item in fields(VlmOcrConfig)}
+    unknown = sorted(set(vlm_ocr) - set(known))
+    if unknown:
+        raise ConfigurationError(f"Unknown vlm_ocr keys: {', '.join(unknown)}")
+    vlm_values = {
+        name: type(getattr(VlmOcrConfig(), name))(value) for name, value in vlm_ocr.items()
+    }
     root = storage.get("root_directory")
     if not root:
         raise ConfigurationError("storage.root_directory is required")
@@ -148,7 +189,7 @@ def load_config(path: str | Path) -> AppConfig:
         extraction=ExtractionConfig(
             max_workers=int(extraction.get("max_workers", 4)),
             native_engine=str(extraction.get("native_engine", "pymupdf")),
-            native_profile=str(extraction.get("native_profile", "native-v1")),
+            native_profile=str(extraction.get("native_profile", "native-v2")),
             minimum_characters_per_page=int(
                 extraction.get("minimum_characters_per_page", 100)
             ),
@@ -160,20 +201,23 @@ def load_config(path: str | Path) -> AppConfig:
             enabled=bool(ocr.get("enabled", True)),
             engine=str(ocr.get("engine", "tesseract")),
             languages=tuple(str(v) for v in ocr.get("languages", ["vie", "eng"])),
-            profile=str(ocr.get("profile", "ocr-v1")),
+            profile=str(ocr.get("profile", "ocr-v2")),
             dpi=int(ocr.get("dpi", 200)),
             tessdata=_resolve(tessdata_value, config_path.parent)
             if tessdata_value
             else None,
         ),
         normalization=NormalizationConfig(
-            profile=str(normalization.get("profile", "normalize-v1")),
+            profile=str(normalization.get("profile", "normalize-v2")),
             unicode_form=str(normalization.get("unicode_form", "NFC")),
             remove_repeated_headers_footers=bool(
                 normalization.get("remove_repeated_headers_footers", True)
             ),
             repair_line_wrap_hyphenation=bool(
                 normalization.get("repair_line_wrap_hyphenation", True)
+            ),
+            split_glued_syllables=bool(
+                normalization.get("split_glued_syllables", True)
             ),
         ),
         logging=LoggingConfig(
@@ -183,6 +227,7 @@ def load_config(path: str | Path) -> AppConfig:
             backup_count=int(logging.get("backup_count", 10)),
             progress_every=int(logging.get("progress_every", 100)),
         ),
+        vlm_ocr=VlmOcrConfig(**vlm_values),
     )
     validate_config(config)
     return config
@@ -225,3 +270,15 @@ def validate_config(config: AppConfig) -> None:
         raise ConfigurationError("normalization.unicode_form is invalid")
     if config.logging.progress_every < 1:
         raise ConfigurationError("logging.progress_every must be at least 1")
+    vlm = config.vlm_ocr
+    if (
+        vlm.dpi < 100
+        or vlm.documents_in_flight < 1
+        or vlm.pages_per_chunk < 1
+        or vlm.region_concurrency < 1
+        or vlm.max_attempts < 1
+        or not 0.1 <= vlm.gpu_memory_utilization <= 0.95
+        or not 0.0 <= vlm.native_min_validity <= 1.0
+        or not vlm.server_url.startswith("http")
+    ):
+        raise ConfigurationError("vlm_ocr settings are out of range")

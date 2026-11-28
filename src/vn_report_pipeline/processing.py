@@ -19,6 +19,7 @@ from vn_report_pipeline.logging_config import log_event
 from vn_report_pipeline.metadata import MetadataRepository
 from vn_report_pipeline.models import ArtifactKind, Stage, StageStatus
 from vn_report_pipeline.storage import LocalStorage
+from vn_report_pipeline.textcheck import split_glued_syllables, vietnamese_issues
 
 
 class ProcessingService:
@@ -101,20 +102,21 @@ class ProcessingService:
                 )
                 success += 1
             except Exception as error:
+                message = f"{type(error).__name__}: {error}".rstrip(": ")
                 self.repository.record_stage_result(
-                    execution, row["document_id"], stage, StageStatus.FAILED, str(error)
+                    execution, row["document_id"], stage, StageStatus.FAILED, message
                 )
                 failed += 1
                 log_event(
                     self.logger,
                     logging.ERROR,
-                    f"{label} failed for {row['document_id']}: {error}",
+                    f"{label} failed for {row['document_id']}: {message}",
                     run_id=run_id,
                     stage=stage.value,
                     document_id=row["document_id"],
                     ticker=row["ticker"],
                     report_year=row["report_year"],
-                    error=str(error),
+                    error=message,
                     duration_seconds=round(time.monotonic() - document_started, 3),
                 )
             now = time.monotonic()
@@ -177,7 +179,7 @@ class ProcessingService:
                 raise ValueError("PDF has no pages")
             last_page_progress = time.monotonic()
             for index, page in enumerate(document):
-                text = page.get_text("text", sort=True)
+                text = _page_text(page)
                 quality = _quality(
                     text, self.config.extraction.minimum_characters_per_page
                 )
@@ -409,7 +411,7 @@ def _ocr_worker(job: dict[str, Any], messages: Any) -> None:
                         full=True,
                         tessdata=job.get("tessdata"),
                     )
-                text = page.get_text("text", textpage=textpage, sort=True)
+                text = _page_text(page, textpage)
                 quality = _quality(text, int(job["minimum_characters"]))
                 replacement = _page_dict(
                     row, index + 1, text, "ocr", page.rect, quality
@@ -490,6 +492,26 @@ def _silence_native_stderr():
         os.close(null_fd)
 
 
+def _strip_edge_lines(text: str, repeated: set[str]) -> str:
+    """Drop a repeated header/footer only where it is the page's first or last
+    nonblank line, leaving identical sentences in the body untouched."""
+    lines = text.splitlines()
+    content = [index for index, line in enumerate(lines) if line.strip()]
+    drop = {
+        index
+        for index in (content[:1] + content[-1:])
+        if lines[index].strip() in repeated
+    }
+    return "\n".join(line for index, line in enumerate(lines) if index not in drop)
+
+
+def _page_text(page: Any, textpage: Any = None) -> str:
+    # sort=True merges every text run at the same height into one line, padded
+    # with spaces: on OCR pages and multi-column layouts that interleaves
+    # columns into word salad. Content-stream order keeps reading order.
+    return page.get_text("text", textpage=textpage, sort=False)
+
+
 def _quality(text: str, minimum: int) -> dict[str, Any]:
     stripped = "".join(character for character in text if not character.isspace())
     count = len(stripped)
@@ -500,7 +522,14 @@ def _quality(text: str, minimum: int) -> dict[str, Any]:
     ) / max(1, count)
     length_score = min(1.0, count / max(1, minimum))
     score = max(0.0, min(1.0, length_score * printable * (1 - replacement)))
-    needs_ocr = count < minimum or printable < 0.85 or replacement > 0.02
+    issues = vietnamese_issues(text)
+    if issues:
+        # A legacy-font or diacritic-stripped text layer is unusable even when
+        # it has enough characters; OCR of the rendered page recovers Unicode.
+        score = min(score, 0.5)
+    needs_ocr = (
+        count < minimum or printable < 0.85 or replacement > 0.02 or bool(issues)
+    )
     return {
         "character_count": count,
         "printable_ratio": printable,
@@ -560,8 +589,15 @@ def _normalize_pages(texts: list[str], config: AppConfig) -> list[str]:
         text = "".join(
             ch for ch in text if ch in "\n\t" or unicodedata.category(ch) != "Cc"
         )
+        # Collapse horizontal padding left by PDF layout.
+        # Tabs are table-cell separators and stay, empty cells included.
+        text = re.sub(r"[  ]{2,}", " ", text)
         if config.normalization.repair_line_wrap_hyphenation:
-            text = re.sub(r"(?<=\w)-\n(?=\w)", "", text)
+            # Only English words hyphenate at line ends; Vietnamese syllables
+            # do not, and digits ("2014-\n2019") are ranges, not breaks.
+            text = re.sub(r"(?<=[A-Za-z])-\n(?=[a-z])", "", text)
+        if config.normalization.split_glued_syllables:
+            text = split_glued_syllables(text)
         normalized.append(text)
     if config.normalization.remove_repeated_headers_footers and len(normalized) >= 3:
         edge_lines = []
@@ -577,10 +613,5 @@ def _normalize_pages(texts: list[str], config: AppConfig) -> list[str]:
             if count >= threshold
         }
         if repeated:
-            normalized = [
-                "\n".join(
-                    line for line in text.splitlines() if line.strip() not in repeated
-                )
-                for text in normalized
-            ]
+            normalized = [_strip_edge_lines(text, repeated) for text in normalized]
     return normalized

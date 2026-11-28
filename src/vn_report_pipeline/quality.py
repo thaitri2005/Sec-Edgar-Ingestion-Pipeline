@@ -13,9 +13,11 @@ from vn_report_pipeline.config import AppConfig
 from vn_report_pipeline.metadata import MetadataRepository
 from vn_report_pipeline.models import ArtifactKind
 from vn_report_pipeline.storage import LocalStorage
+from vn_report_pipeline.textcheck import vietnamese_issues
 
 
-PROFILE = "quality-v1"
+PROFILE = "quality-v2"
+WARN_BAD_PAGE_RATIO = 0.05
 _PAGE_MARKER = re.compile(r"(?m)^<<<PAGE (\d+)>>>\s*$")
 _MOJIBAKE = re.compile(
     r"(?:Ã[\u0080-\u00bf]|Â[\u0080-\u00bf]|â[\u0080-\u00bf]{1,2}|ï¿½|ÐÏ)"
@@ -52,7 +54,11 @@ def inspect_normalized_text(
         symbols = sum(unicodedata.category(ch)[0] in {"P", "S"} for ch in compact) / max(1, length)
         tokens = re.findall(r"\S+", page)
         single = sum(len(token.strip(".,:;()[]{}")) <= 1 for token in tokens) / max(1, len(tokens))
-        longest_line = max((len(line) for line in page.splitlines()), default=0)
+        # Measure content, not layout padding: v1 text kept runs of thousands of
+        # spaces, which made line length flag nearly every OCR document.
+        longest_line = max(
+            (len(" ".join(line.split())) for line in page.splitlines()), default=0
+        )
         page_bad = False
         page_severe = False
         if length < 20:
@@ -75,6 +81,12 @@ def inspect_normalized_text(
             flags["encoding_or_binary_garbage"] += 1
             page_bad = True
             page_severe = True
+        for issue in vietnamese_issues(page):
+            # TCVN3/VNI fonts or a diacritic-stripped layer that OCR did not
+            # replace; the words cannot be matched against Unicode Vietnamese.
+            flags[issue] += 1
+            page_bad = True
+            page_severe = True
         if page_bad:
             bad_pages += 1
         if page_severe:
@@ -94,7 +106,15 @@ def inspect_normalized_text(
         or (severe_pages >= 3 and severe_ratio >= 0.50)
         or flags["encoding_or_binary_garbage"] >= 3
     )
-    warned = bool(flags) or unresolved_pages > 0
+    # A single blank or noisy page should not mark a 100-page report; sparse
+    # pages (covers, dividers) and unresolved pages are reported as flags.
+    unresolved_ratio = unresolved_pages / max(1, len(pages))
+    warned = (
+        bad_ratio >= WARN_BAD_PAGE_RATIO
+        or unresolved_ratio >= WARN_BAD_PAGE_RATIO
+        or severe_pages > 0
+        or bool(flags["page_count_mismatch"] or flags["extreme_document_length"])
+    )
     status = "EXCLUDE" if severe else "WARN" if warned else "PASS"
     return {
         "status": status,
@@ -115,21 +135,28 @@ def audit_run(
     storage: LocalStorage,
     run_id: int,
     limit: int | None = None,
+    text_profile: str | None = None,
 ) -> QualitySummary:
+    """Classify each document's normalized text. ``text_profile`` audits the
+    v3 text build (e.g. ``text-v3``) instead of the configured normalization."""
     logger = logging.getLogger("vn_report_pipeline")
-    documents = [
-        row
-        for row in repository.documents(run_id)
-        if row["normalization_status"] == "SUCCESS"
-    ]
-    if limit is not None:
-        documents = documents[:limit]
+    profile = text_profile or config.normalization.profile
+    report_profile = f"quality-{text_profile}" if text_profile else PROFILE
     artifacts = {
         row["document_id"]: row
         for row in repository.artifacts_for_run(run_id)
-        if row["kind"] == ArtifactKind.TEXT
-        and row["profile"] == config.normalization.profile
+        if row["kind"] == ArtifactKind.TEXT and row["profile"] == profile
     }
+    # For a v3 text build every downloaded document is audited: one without
+    # text (failed permanently) is reported as EXCLUDE, not silently omitted.
+    documents = [
+        row
+        for row in repository.documents(run_id)
+        if (row["download_status"] == "SUCCESS" if text_profile
+            else row["normalization_status"] == "SUCCESS")
+    ]
+    if limit is not None:
+        documents = documents[:limit]
     logger.info(
         "Quality audit started: %s normalized documents for run %s",
         f"{len(documents):,}",
@@ -161,8 +188,10 @@ def audit_run(
             result = inspect_normalized_text(
                 text,
                 int(document["page_count"]) if document["page_count"] is not None else None,
-                int(document["low_quality_pages"] or 0),
+                0 if text_profile else int(document["low_quality_pages"] or 0),
             )
+            if text_profile:
+                _apply_validity(result, text)
         record = {
             "document_id": document_id,
             "ticker": document["ticker"],
@@ -194,8 +223,8 @@ def audit_run(
             )
             last_progress = now
 
-    report_path = storage.quality_report_path(PROFILE, run_id)
-    summary_path = storage.quality_summary_path(PROFILE, run_id)
+    report_path = storage.quality_report_path(report_profile, run_id)
+    summary_path = storage.quality_summary_path(report_profile, run_id)
     storage.write_atomic(
         report_path,
         (
@@ -205,8 +234,8 @@ def audit_run(
     )
     summary_payload = {
         "run_id": run_id,
-        "profile": PROFILE,
-        "normalization_profile": config.normalization.profile,
+        "profile": report_profile,
+        "normalization_profile": profile,
         "audited": len(results),
         "PASS": counts["PASS"],
         "WARN": counts["WARN"],
@@ -225,6 +254,24 @@ def audit_run(
         len(results), counts["PASS"], counts["WARN"], counts["EXCLUDE"],
         report_path.as_posix(), summary_path.as_posix(),
     )
+
+
+def _apply_validity(result: dict[str, Any], text: str) -> None:
+    """Grade a v3 document by Vietnamese syllable validity: the share of scored
+    words that are well-formed syllables. Clean reports score above 0.97."""
+    from vn_report_pipeline.vietnamese import syllable_validity
+
+    scores = syllable_validity(_PAGE_MARKER.sub(" ", text))
+    scored = int(scores["vietnamese_valid"]) + int(scores["invalid"])
+    validity = float(scores["ratio"]) if scored >= 50 else 1.0
+    result["validity"] = round(validity, 6)
+    if validity < 0.80:
+        result["flags"]["low_syllable_validity"] = 1
+        result["status"] = "EXCLUDE"
+    elif validity < 0.93:
+        result["flags"]["reduced_syllable_validity"] = 1
+        if result["status"] == "PASS":
+            result["status"] = "WARN"
 
 
 def _duration(seconds: float) -> str:

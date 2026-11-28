@@ -4,6 +4,15 @@
 > normalized text artifacts, full verification of 53,497 registered artifacts,
 > and a completed `quality-v1` audit. Twenty-seven source/processing exceptions
 > remain explicit in SQLite.
+>
+> **Known defect in the v1 text (2026-11-28):** `native-v1` and `ocr-v1` used
+> PyMuPDF `get_text(sort=True)`, which merges every text run at the same height
+> into one space-padded line. On OCR pages (48% of all pages) this scrambles
+> words out of reading order, and on multi-column native pages it interleaves
+> columns. `normalize-v1` text is therefore unreliable for NLP, and most
+> `quality-v1` WARN/EXCLUDE labels measure that padding. The v2 profiles
+> (`native-v2`, `ocr-v2`, `normalize-v2`, `quality-v2`) fix this; see
+> "Reprocessing with v2 profiles" below. v1 artifacts are kept on disk.
 
 This pipeline acquires and prepares Vietnamese listed-company annual reports for
 reproducible NLP research. It is separate from the SEC pipeline because these
@@ -13,6 +22,76 @@ accessions, and their archival format is PDF rather than TXT/HTML.
 The initial research scope is fixed to report years **2008–2025**. Live HSX/HNX collection is out of scope for the first implementation.
 
 For the implemented SEC workflow, see [PIPELINE_WORKFLOW.md](PIPELINE_WORKFLOW.md).
+
+## Text build v3 (current; use this for NLP)
+
+`build-text` replaces the extract/ocr/normalize stages for research text. It
+reads each page's own text layer when that is valid Vietnamese/English,
+converts TCVN3/VNI legacy fonts to Unicode, and sends every other page through
+layout-aware PaddleOCR-VL-1.6 served by vLLM in Docker. Why this design, and
+the benchmark behind it: [EXPERIMENT_LOG.md](EXPERIMENT_LOG.md) and
+[benchmarks/vn_ocr/README.md](../benchmarks/vn_ocr/README.md).
+
+Prerequisites (once per machine): Docker Desktop with GPU support, an NVIDIA
+driver with CUDA 12.9 or newer, and the `ocr` extra:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install torch==2.11.0 torchvision==0.26.0 `
+  --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install -e ".[ocr]"
+```
+
+The whole job is one command; rerun the identical command after any stop,
+crash, reboot, or failure:
+
+```powershell
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml build-text --run-id 1
+```
+
+- It starts Docker Desktop and the `vn-ocr-vllm` container if needed (first
+  start downloads ~2 GB of model weights into the `vn-ocr-hf` Docker volume).
+- Each document is written atomically and committed once; finished documents
+  are skipped on rerun.
+- A failed document is retried on the next run, up to `vlm_ocr.max_attempts`
+  (3). Attempts are counted before work starts, so a document that crashes the
+  process cannot loop forever. `--retry-failed` gives exhausted documents a
+  fresh set of attempts.
+- An OCR-server outage does not spend attempts: the container is restarted and
+  the document requeued; if the server cannot recover the run stops and asks
+  for a rerun.
+- Ctrl+C stops between page chunks and returns in-flight documents to pending.
+- Only one build-text process can run at a time (lock file in `VN_DATA/tmp`).
+- When every document is finished it writes the quality audit
+  `VN_DATA/quality/quality-text-v3/run-1.jsonl`, which adds document-level
+  syllable validity (`WARN` below 0.93, `EXCLUDE` below 0.80).
+
+Pilot or targeted rerun:
+
+```powershell
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml build-text --run-id 1 --limit 20
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml build-text --run-id 1 `
+  --document-id SPH_2024_c043cd5f --document-id VNT_2010_bc43324b
+```
+
+Server control: `ocr-server start|stop|status`. Stop the server after the run
+to free the GPU.
+
+Outputs (profile `text-v3`):
+
+```text
+VN_DATA/processed/pages/text-v3/{ticker}/{year}/{document_id}.jsonl
+VN_DATA/processed/text/text-v3/{ticker}/{year}/{document_id}.txt
+```
+
+Each JSONL line is one page: `page_number`, `text` (body in reading order;
+tables as tab-separated rows), `furniture` (running headers, footers, page
+numbers kept out of the body), `method` (`native`, `transcoded-tcvn3`,
+`transcoded-vni`, `ocr-vlm`, `blank`, or a `-fallback`/`-preferred` native
+variant), `validity`, `native_validity`, `rotation`, `layout_regions`,
+`fallback_regions` (regions read by Tesseract after the VLM looped), and
+`pdf_engine` (`pymupdf`, `pdfium`, or `pymupdf-repaired` for PDFs whose page
+tree was rebuilt). SQLite table `document_texts` holds per-document status,
+attempts, page-method counts, validity, and paths.
 
 ## 1. Objective and outputs
 
@@ -134,10 +213,11 @@ The companion package lives under `src/vn_report_pipeline/` and exposes a separa
 | `extract --run-id N` | Perform native page-level text extraction. |
 | `ocr --run-id N` | OCR only pages/documents that fail configured text-quality thresholds. |
 | `normalize --run-id N` | Create reproducible normalized TXT from page-level raw text. |
-| `stats --run-id N` | Report source, extraction, OCR, language, year, and quality counts. |
+| `stats --run-id N` | Report source, extraction, OCR, normalization, and year counts. |
 | `verify --run-id N` | Verify SQLite metadata, file presence, PDF validity, and optional checksums. |
 | `audit-quality --run-id N` | Classify normalized text as `PASS`, `WARN`, or `EXCLUDE` without modifying artifacts. |
 | `retry-failed --run-id N --stage STAGE` | Retry failures only for download, extraction, OCR, or normalization. |
+| `reprocess --run-id N --from-stage STAGE` | Return a stage and its downstream stages to `PENDING` so new configured profiles are produced. |
 | `run` | Execute the enabled stages in order; intended only after the pilot is validated. |
 
 Operational commands:
@@ -155,7 +235,46 @@ Operational commands:
 .\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml audit-quality --run-id 1
 ```
 
-The quality audit writes `VN_DATA/quality/quality-v1/run-N.jsonl` plus a compact
+### Reprocessing with v2 profiles
+
+Stage statuses are stored per document, not per profile, so changing a profile
+name in the config does not by itself make work pending. After changing
+profiles, reset and rerun the stages in order. Run one stage command at a time,
+because each command returns every stale `RUNNING` row in the run to `PENDING`:
+
+```powershell
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml reprocess --run-id 1 --from-stage extraction
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml extract --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml ocr --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml normalize --run-id 1
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml audit-quality --run-id 1
+```
+
+Artifacts and page-quality rows are keyed by profile, so v1 outputs remain. The
+v1 OCR pass ran at about 0.04 documents/s (roughly 3.5 days for 11,898
+documents); expect a similar or longer v2 OCR pass, because v2 also sends
+legacy-font and diacritic-stripped pages to OCR.
+
+v2 changes:
+
+- page text uses PyMuPDF content-stream order (`sort=False`);
+- pages whose text layer is TCVN3/VNI legacy-font text, or Vietnamese whose
+  diacritics an old embedded OCR layer stripped, are sent to OCR;
+- normalization collapses horizontal padding, repairs line-end hyphenation only
+  between Latin letters (never `2014-` + `2019` or Vietnamese), removes repeated
+  headers and footers only from a page's first or last line, and restores the
+  syllable spaces MuPDF's OCR drops after marked vowels (`quản trịdoanh` to
+  `quản trị doanh`, `sựvà` to `sự và`, `vềCông` to `về Công`) where Vietnamese
+  spelling makes the boundary certain;
+- `quality-v2` measures line length after collapsing whitespace, flags legacy
+  encodings, and marks a document `WARN` only when at least 5% of pages are bad
+  or unresolved, or any page is severely corrupted.
+
+The syllable repair cannot split ambiguous cases such as `tổchức`, because `c`
+and `ch` are valid syllable endings. Downstream word segmentation should expect
+some residual joined syllables on OCR pages.
+
+The quality audit writes `VN_DATA/quality/quality-v2/run-N.jsonl` plus a compact
 summary JSON. It conservatively excludes only structural mismatches, pervasive
 severe layout corruption, binary/mojibake-like content, or extreme document
 anomalies. Ordinary sparse pages, tables, and localized OCR noise are warnings.
@@ -285,9 +404,11 @@ Native extraction is accepted only after document-level and page-level quality c
 - non-whitespace character count;
 - proportion of pages with meaningful text;
 - replacement/control-character rate;
-- repeated-glyph or obvious mojibake patterns;
-- ratio of alphabetic text to drawing/image-only content; and
-- Vietnamese/English language detection confidence.
+- TCVN3/VNI legacy-font text and Vietnamese with stripped diacritics.
+
+The implemented page check uses the non-whitespace character count, the
+printable-character ratio, the replacement/control-character rate, and the
+legacy-encoding checks above. Language detection is not implemented.
 
 ### Selective OCR
 
@@ -297,7 +418,9 @@ The implementation uses Tesseract with pinned Vietnamese and English language
 data. The engine is isolated behind the extraction layer so it can later be
 benchmarked or replaced without changing document identity or raw PDFs.
 
-OCR output never replaces native raw extraction silently. Each page stores its method, engine version, language configuration, and quality metrics.
+OCR output never replaces native raw extraction silently. Each page stores its
+method and quality metrics; the OCR language and DPI are recorded in the stage
+configuration snapshot (`stage_executions.config_json`).
 
 A page that remains blank or sparse after OCR is retained with its quality flag
 and reported as a warning. It does not fail an otherwise usable document. Actual
@@ -316,7 +439,7 @@ pending report. Repeating the normal `ocr` command skips that failed document;
 Page JSONL is the canonical NLP extraction artifact:
 
 ```json
-{"document_id":"zenodo-20949551-ACB-2024","ticker":"ACB","report_year":2024,"page":37,"text":"...","method":"native","language":"vi","character_count":2841,"profile":"native-v1"}
+{"document_id":"ACB_2024_1a2b3c4d","ticker":"ACB","report_year":2024,"page_number":37,"text":"...","method":"native","character_count":2841,"printable_ratio":1.0,"replacement_ratio":0.0,"quality_score":1.0,"needs_ocr":false,"width":595.0,"height":842.0,"error":null}
 ```
 
 The document TXT is a convenience derivative created by joining pages with explicit markers:
@@ -338,10 +461,10 @@ Raw extracted/OCR text and normalized text are different artifacts. Normalizatio
 - apply Unicode NFC;
 - standardize line endings;
 - remove repeated page headers and footers only when confidently detected;
-- repair line-wrap hyphenation using documented rules;
-- preserve paragraph and page boundaries;
-- remove illegal control characters; and
-- record language classification without translating text.
+- repair line-wrap hyphenation between Latin letters only;
+- restore syllable spaces dropped by OCR (v2);
+- preserve paragraph and page boundaries; and
+- remove illegal control characters.
 
 Normalization must not silently:
 
@@ -372,10 +495,9 @@ D:\Seed Grant Project\VN_DATA\
 |   `-- annual-reports/{ticker}/{report_year}/{document_id}.pdf
 |-- processed/
 |   |-- pages/{profile}/{ticker}/{report_year}/{document_id}.jsonl
-|   |-- text/{profile}/{ticker}/{report_year}/{document_id}.txt
-|   `-- ocr-pdf/{profile}/{ticker}/{report_year}/{document_id}.pdf
+|   `-- text/{profile}/{ticker}/{report_year}/{document_id}.txt
 |-- quality/
-|   `-- quality-v1/{run-{id}.jsonl,run-{id}-summary.json}
+|   `-- quality-{v1,v2}/{run-{id}.jsonl,run-{id}-summary.json}
 |-- metadata/
 |   `-- metadata.db
 |-- logs/
@@ -397,9 +519,10 @@ would create ambiguous identifiers and lifecycle rules.
 | `datasets` | Provider, record ID, DOI, version, license, retrieval time, and citation. |
 | `companies` | Normalized ticker plus source ticker and optional identity enrichment. |
 | `documents` | One annual report per source record, with report year and source provenance. |
-| `artifacts` | Archive, PDF, page JSONL, TXT, and OCR-PDF metadata and checksums. |
-| `extraction_profiles` | Versioned engines, tool versions, thresholds, and normalization settings. |
-| `page_quality` | Per-page extraction method, counts, language, quality flags, and errors. |
+| `source_files` | Zenodo archive and index files with expected and actual checksums. |
+| `artifacts` | PDF, page JSONL, and TXT metadata and checksums, keyed by profile. |
+| `page_quality` | Per-page extraction method, counts, quality ratios, OCR need, and errors, keyed by profile. |
+| `stage_executions` | Every stage attempt with profile, configuration snapshot, status, and error. |
 | `runs` | Dataset selection, configuration snapshot, lifecycle state, and timestamps. |
 | `run_documents` | Stable run membership, ordinal, and batch number. |
 
@@ -423,8 +546,8 @@ Verification has separate levels:
 2. **Archive:** file presence, expected size, ZIP readability, and SHA-256.
 3. **PDF:** PDF signature, readability, page count, size, and SHA-256.
 4. **Extraction:** valid JSONL, unique ordered pages, page-count agreement, and UTF-8 text.
-5. **OCR:** every `NEEDS_OCR` page resolved or explicitly failed.
-6. **Normalization:** TXT provenance matches the expected extraction and normalization profiles.
+5. **OCR and normalization:** artifact presence, size, and checksum. Unresolved
+   OCR pages are reported by `audit-quality`, not by `verify`.
 
 The integrity verifier checks registered files, metadata, structure, size, and
 optionally every checksum. It does not determine whether text is suitable for a
@@ -447,7 +570,6 @@ Quality reporting can be analyzed by report year and ticker, plus:
 - native-only documents;
 - documents receiving partial or full OCR;
 - empty/low-text pages;
-- Vietnamese, English, mixed, and unknown language counts;
 - median characters and pages per document;
 - duplicate PDF checksums;
 - checksum failures;
@@ -469,7 +591,10 @@ Recovery mirrors the SEC pipeline while remaining stage-aware:
 - A failed derived artifact never invalidates an already verified source PDF.
 - `retry-failed --stage extraction` does not redownload PDFs.
 - `retry-failed --stage download` does not erase valid derived artifacts for other documents.
-- Changing an extraction profile creates new derived artifacts instead of overwriting an older reproducible corpus.
+- Changing a profile writes new derived artifacts beside the older ones, but
+  stage statuses are per document: run `reprocess --from-stage STAGE` first.
+- Run one stage command at a time against a run; each command resets every
+  stale `RUNNING` row in the run, including another command's in-flight work.
 
 ## 15. Pilot procedure for a new profile or dataset version
 

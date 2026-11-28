@@ -10,7 +10,7 @@ from typing import Any
 from vn_report_pipeline.models import CatalogDocument, RunStatus, Stage, StageStatus
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def utc_now() -> str:
@@ -158,6 +158,28 @@ class MetadataRepository:
                 completed_at TEXT,
                 error TEXT
             );
+            CREATE TABLE IF NOT EXISTS document_texts(
+                document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+                profile TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                page_count INTEGER,
+                native_pages INTEGER,
+                transcoded_pages INTEGER,
+                ocr_pages INTEGER,
+                blank_pages INTEGER,
+                fallback_regions INTEGER,
+                validity REAL,
+                pages_path TEXT,
+                text_path TEXT,
+                text_checksum TEXT,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                started_at TEXT,
+                completed_at TEXT,
+                last_error TEXT,
+                PRIMARY KEY(document_id, profile)
+            );
+            CREATE INDEX IF NOT EXISTS idx_document_texts_status ON document_texts(profile, status);
             CREATE INDEX IF NOT EXISTS idx_documents_year ON documents(report_year);
             CREATE INDEX IF NOT EXISTS idx_documents_archive ON documents(archive_name);
             CREATE INDEX IF NOT EXISTS idx_documents_download ON documents(download_status);
@@ -171,10 +193,12 @@ class MetadataRepository:
             self.connection.execute(
                 "INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,)
             )
-        elif row["version"] == 1:
-            self.connection.execute(
-                "ALTER TABLE stage_executions ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'"
-            )
+        elif row["version"] in {1, 2}:
+            if row["version"] == 1:
+                self.connection.execute(
+                    "ALTER TABLE stage_executions ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            # v3 adds document_texts, created above.
             self.connection.execute(
                 "UPDATE schema_version SET version=?", (SCHEMA_VERSION,)
             )
@@ -661,6 +685,192 @@ class MetadataRepository:
                 (run_id,),
             )
         return count
+
+    def reset_for_reprocessing(self, run_id: int, stage: Stage) -> int:
+        """Return successful documents to PENDING from ``stage`` onward.
+
+        Stage statuses live on ``documents`` rather than per profile, so a new
+        extraction, OCR, or normalization profile would otherwise find nothing
+        pending. Artifacts and page-quality rows are keyed by profile, so earlier
+        profiles' outputs are kept.
+        """
+        order = [Stage.EXTRACTION, Stage.OCR, Stage.NORMALIZATION]
+        if stage not in order:
+            raise ValueError("Reprocessing starts at extraction, ocr, or normalization")
+        stages = order[order.index(stage):]
+        assignments = ",".join(f"{_stage_column(item)}='PENDING'" for item in stages)
+        if stage == Stage.OCR:
+            # Only documents whose extraction found low-quality pages need OCR.
+            condition = "extraction_status='NEEDS_OCR'"
+        elif stage == Stage.NORMALIZATION:
+            condition = "ocr_status IN ('SUCCESS','NOT_REQUIRED')"
+        else:
+            condition = "download_status='SUCCESS'"
+        with self.connection:
+            count = self.connection.execute(
+                f"""UPDATE documents SET {assignments},last_error=NULL,updated_at=?
+                WHERE {condition} AND document_id IN
+                (SELECT document_id FROM run_documents WHERE run_id=?)""",
+                (utc_now(), run_id),
+            ).rowcount
+            self.connection.execute(
+                "UPDATE runs SET status='PENDING',completed_at=NULL,last_error=NULL WHERE id=?",
+                (run_id,),
+            )
+        return count
+
+    # ------------------------------------------------------------ text build v3
+
+    def text_build_items(
+        self, run_id: int, profile: str, max_attempts: int, limit: int | None = None,
+        document_ids: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Documents whose text for ``profile`` is missing, interrupted, or failed
+        with attempts left, in stable run order."""
+        rows = self.connection.execute(
+            """SELECT d.document_id,d.ticker,d.report_year,d.page_count,pdf.local_path AS pdf_path,
+            t.status AS text_status,COALESCE(t.attempts,0) AS attempts
+            FROM run_documents rd
+            JOIN documents d ON d.document_id=rd.document_id
+            JOIN artifacts pdf ON pdf.document_id=d.document_id AND pdf.kind='PDF'
+                AND pdf.status='SUCCESS'
+            LEFT JOIN document_texts t ON t.document_id=d.document_id AND t.profile=?
+            WHERE rd.run_id=? AND d.download_status='SUCCESS'
+              AND (t.status IS NULL OR t.status='PENDING'
+                   OR (t.status IN ('RUNNING','FAILED') AND t.attempts<?))
+            ORDER BY rd.ordinal""",
+            (profile, run_id, max_attempts),
+        ).fetchall()
+        items = [dict(row) for row in rows]
+        if document_ids is not None:
+            wanted = set(document_ids)
+            items = [item for item in items if item["document_id"] in wanted]
+        return items[:limit] if limit is not None else items
+
+    def start_text_build(self, document_id: str, profile: str, config_json: str) -> int:
+        """Count the attempt before work starts, so a crash that kills the
+        process still uses up an attempt and cannot loop forever."""
+        now = utc_now()
+        with self.connection:
+            self.connection.execute(
+                """INSERT INTO document_texts(document_id,profile,status,attempts,config_json,started_at)
+                VALUES(?,?,'RUNNING',1,?,?)
+                ON CONFLICT(document_id,profile) DO UPDATE SET status='RUNNING',
+                attempts=document_texts.attempts+1,config_json=excluded.config_json,
+                started_at=excluded.started_at,completed_at=NULL,last_error=NULL""",
+                (document_id, profile, config_json, now),
+            )
+        row = self.connection.execute(
+            "SELECT attempts FROM document_texts WHERE document_id=? AND profile=?",
+            (document_id, profile),
+        ).fetchone()
+        return int(row["attempts"])
+
+    def finish_text_build(
+        self, document_id: str, profile: str, status: str, error: str | None = None,
+        **fields: Any,
+    ) -> None:
+        allowed = {
+            "page_count", "native_pages", "transcoded_pages", "ocr_pages", "blank_pages",
+            "fallback_regions", "validity", "pages_path", "text_path", "text_checksum",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"Unknown text build fields: {sorted(unknown)}")
+        assignments = "".join(f",{name}=?" for name in fields)
+        with self.connection:
+            self.connection.execute(
+                f"""UPDATE document_texts SET status=?,completed_at=?,last_error=?{assignments}
+                WHERE document_id=? AND profile=?""",
+                (status, utc_now(), error, *fields.values(), document_id, profile),
+            )
+
+    def fail_exhausted_running(self, run_id: int, profile: str, max_attempts: int) -> int:
+        """A RUNNING row at startup means the process died mid-document. If that
+        was its last allowed attempt, it is a crash loop: stop retrying it."""
+        with self.connection:
+            return self.connection.execute(
+                """UPDATE document_texts SET status='FAILED',completed_at=?,
+                last_error=COALESCE(last_error,'process died while building this document')
+                WHERE profile=? AND status='RUNNING' AND attempts>=? AND document_id IN
+                (SELECT document_id FROM run_documents WHERE run_id=?)""",
+                (utc_now(), profile, max_attempts, run_id),
+            ).rowcount
+
+    def commit_text_build(
+        self, document_id: str, profile: str,
+        artifacts: list[tuple[str, str, int, str]], **fields: Any,
+    ) -> None:
+        """Register a document's artifacts and mark it SUCCESS in one transaction."""
+        allowed = {
+            "page_count", "native_pages", "transcoded_pages", "ocr_pages", "blank_pages",
+            "fallback_regions", "validity", "pages_path", "text_path", "text_checksum",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"Unknown text build fields: {sorted(unknown)}")
+        now = utc_now()
+        assignments = "".join(f",{name}=?" for name in fields)
+        with self.connection:
+            for kind, local_path, size, checksum in artifacts:
+                self.connection.execute(
+                    """INSERT INTO artifacts(document_id,kind,profile,local_path,file_size,checksum,
+                    status,created_at,updated_at) VALUES(?,?,?,?,?,?,'SUCCESS',?,?)
+                    ON CONFLICT(document_id,kind,profile) DO UPDATE SET local_path=excluded.local_path,
+                    file_size=excluded.file_size,checksum=excluded.checksum,status='SUCCESS',
+                    updated_at=excluded.updated_at,last_error=NULL""",
+                    (document_id, kind, profile, local_path, size, checksum, now, now),
+                )
+            self.connection.execute(
+                f"""UPDATE document_texts SET status='SUCCESS',completed_at=?,last_error=NULL
+                {assignments} WHERE document_id=? AND profile=?""",
+                (now, *fields.values(), document_id, profile),
+            )
+
+    def release_text_build(self, document_id: str, profile: str, error: str) -> None:
+        """Return an interrupted document to PENDING without spending its attempt
+        (the OCR server went away or the operator stopped the run)."""
+        with self.connection:
+            self.connection.execute(
+                """UPDATE document_texts SET status='PENDING',attempts=MAX(0,attempts-1),
+                last_error=? WHERE document_id=? AND profile=? AND status='RUNNING'""",
+                (error, document_id, profile),
+            )
+
+    def reset_text_build_failures(self, run_id: int, profile: str) -> int:
+        with self.connection:
+            return self.connection.execute(
+                """UPDATE document_texts SET status='PENDING',attempts=0,last_error=NULL
+                WHERE profile=? AND status='FAILED' AND document_id IN
+                (SELECT document_id FROM run_documents WHERE run_id=?)""",
+                (profile, run_id),
+            ).rowcount
+
+    def text_build_counts(self, run_id: int, profile: str, max_attempts: int) -> dict[str, int]:
+        row = self.connection.execute(
+            """SELECT COUNT(*) AS documents,
+            SUM(t.status='SUCCESS') AS successful,
+            SUM(t.status='FAILED' AND t.attempts>=?) AS failed_final,
+            SUM(t.status='FAILED' AND t.attempts<?) AS failed_retryable,
+            SUM(t.status IS NULL OR t.status='PENDING'
+                OR (t.status='RUNNING' AND t.attempts<?)) AS pending,
+            SUM(COALESCE(t.ocr_pages,0)) AS ocr_pages,
+            SUM(COALESCE(t.page_count,0)) AS pages
+            FROM run_documents rd JOIN documents d ON d.document_id=rd.document_id
+            LEFT JOIN document_texts t ON t.document_id=d.document_id AND t.profile=?
+            WHERE rd.run_id=? AND d.download_status='SUCCESS'""",
+            (max_attempts, max_attempts, max_attempts, profile, run_id),
+        ).fetchone()
+        return {key: int(row[key] or 0) for key in row.keys()}
+
+    def text_build_failures(self, run_id: int, profile: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT t.document_id,t.attempts,t.last_error FROM document_texts t
+            JOIN run_documents rd ON rd.document_id=t.document_id AND rd.run_id=?
+            WHERE t.profile=? AND t.status='FAILED' ORDER BY t.document_id""",
+            (run_id, profile),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def stats(self, run_id: int) -> dict[str, Any]:
         run = dict(self.get_run(run_id))

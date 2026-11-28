@@ -20,4 +20,5 @@ logs/
 
 configs/config.yaml
 configs/ciks.csv
-
+benchmarks/vn_ocr/eval_set/
+benchmarks/vn_ocr/results/

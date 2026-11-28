@@ -15,6 +15,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Vietnamese text build v3 (vn-reports build-text). Install torch from the CUDA
+# index first:  pip install torch==2.11.0 torchvision==0.26.0
+#                 --index-url https://download.pytorch.org/whl/cu128
+ocr = [
+    "opencv-python-headless==5.1.0.95",
+    "pillow==13.0.0",
+    "pypdfium2==5.15.2",
+    "torch==2.11.0",
+    "torchvision==0.26.0",
+    "transformers==5.24.1",
+]
 dev = [
     "pytest==8.3.4",
     "responses==0.25.3",

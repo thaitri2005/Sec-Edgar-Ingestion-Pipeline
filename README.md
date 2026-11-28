@@ -16,6 +16,8 @@ and restart-safe commands. Runtime data stays outside Git.
   [docs/PIPELINE_WORKFLOW.md](docs/PIPELINE_WORKFLOW.md)
 - Vietnam workflow, OCR, quality rules, and storage detail:
   [docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md](docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md)
+- Experiments, benchmarks, and the reasoning behind current designs:
+  [docs/EXPERIMENT_LOG.md](docs/EXPERIMENT_LOG.md)
 - Current milestones and remaining work:
   [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
 - Detailed Vietnam engineering plan:
@@ -82,6 +84,10 @@ CSV with a `cik` column using `--cik-file`.
 # 5. Create NLP text from only the primary filing document
 .\.venv\Scripts\sec-edgar.exe --config configs\config.yaml process-text `
   --run-id RUN_ID --workers 5
+
+# 6. Record all co-registrant CIKs, SIC codes, and fiscal year ends
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml extract-headers `
+  --run-id RUN_ID
 ```
 
 Repeat the same `download` or `process-text` command after `Ctrl+C`, a restart,
@@ -124,6 +130,13 @@ The historical source is fixed at 13,884 PDFs. Its four archives total about
 .\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml audit-quality --run-id RUN_ID
 ```
 
+**For NLP text, use the v3 text build instead of steps 3's extract/ocr/normalize**
+(one restartable command; layout-aware GPU OCR; see the Vietnam runbook):
+
+```powershell
+.\.venv\Scripts\vn-reports.exe --config configs\vn_reports.yaml build-text --run-id 1
+```
+
 Every stage is restart-safe. To retry only one failed stage:
 
 ```powershell
@@ -153,7 +166,7 @@ recent item. `stats` can be slower on the large SEC SQLite database.
 ```text
 SEC_DATA/
 |-- raw/{10-K,10-Q,8-K}/{cik}/{year}/{accession}.{txt,htm}
-|-- processed/text/clean-v1/{form}/{cik}/{year}/{accession}.txt
+|-- processed/text/clean-v2/{form}/{cik}/{year}/{accession}.txt
 |-- metadata/metadata.db
 `-- logs/pipeline.jsonl
 
@@ -168,8 +181,21 @@ VN_DATA/
 ```
 
 SEC raw TXT is the complete archival submission and can include exhibits and
-markup. Use `processed/text/clean-v1` for ordinary NLP. Vietnam normalized TXT
-preserves `<<<PAGE N>>>` boundaries.
+markup. Use `processed/text/clean-v2` for ordinary NLP. `clean-v1` is retained
+for reproducibility but keeps HTML source line wrapping, which splits many
+sentences across lines. A 10-K's Exhibit 13 annual report, when filed, follows an
+`<<<EXHIBIT EX-13>>>` marker in clean-v2. Vietnam normalized TXT preserves
+`<<<PAGE N>>>` boundaries.
+
+Discovery stores a jointly filed submission under only one registrant, the
+lowest CIK listed in the master index. For firm-level panels, join
+`filing_entities` (every co-registrant with SIC code, state, and fiscal year
+end) instead of relying on `filings.cik` alone.
+
+**Do not use Vietnam `normalize-v1` text for NLP.** v1 extraction scrambled
+OCR pages (48% of all pages) out of reading order and kept legacy TCVN3/VNI font
+text. Use the `text-v3` output of `build-text` (see the Vietnam runbook);
+`processed/text/text-v3/` holds the documents built so far.
 
 Vietnam quality labels are screening aids:
 
@@ -182,13 +208,19 @@ Vietnam quality labels are screening aids:
 
 | Corpus | Acquisition | Derived text |
 | --- | --- | --- |
-| SEC 10-K, run 2 | 149,157/149,158 acquired | 149,154 clean; 3 irrecoverable non-text/stub filings |
-| SEC 10-Q, run 4 | 375,989/375,990 acquired | 375,781 clean; 208 legacy-parser failures awaiting retry |
-| SEC 8-K, run 6 | 560,166/560,166 acquired | 560,150 clean; 16 failures awaiting retry |
-| Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | 13,857 normalized; QA: 1,452 PASS, 11,041 WARN, 1,364 EXCLUDE |
+| SEC 10-K, run 2 | 149,157/149,158 acquired | clean-v1: 149,154; 3 blank/stub/image-only filings |
+| SEC 10-Q, run 4 | 375,989/375,990 acquired | clean-v1: 375,984; 5 blank/stub filings |
+| SEC 8-K, run 6 | 560,166/560,166 acquired | clean-v1: 560,164; 2 blank/stub filings |
+| Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | normalize-v1: 13,857, unreliable (see below); text-v3: 12 pilot documents, full build pending |
 
-The three remaining run-2 clean-text failures are one blank filing, one stub,
-and one image-only filing. The Vietnam run remains `PARTIAL` because 26 source
+The remaining clean-text failures produce fewer than 20 non-space characters
+from the primary document and were reviewed as blank, stub, or image-only.
+clean-v2 is being generated for run 2 first; run 4 and run 6 still need
+`process-text` to create clean-v2.
+
+The filing-year ranges end with filings submitted in 2025. Most fiscal-2025
+10-Ks were filed in early 2026, so a 2026 discovery run is needed before the
+corpus covers fiscal 2025. The Vietnam run remains `PARTIAL` because 26 source
 PDFs are malformed and one isolated OCR worker crashed; those failures are
 recorded rather than silently omitted.
 

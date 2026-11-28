@@ -181,7 +181,7 @@ def test_schema_one_migrates_stage_configuration_snapshot(tmp_path: Path) -> Non
             repository.connection.execute(
                 "SELECT version FROM schema_version"
             ).fetchone()["version"]
-            == 2
+            == 3
         )
         columns = {
             row["name"]

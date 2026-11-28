@@ -64,6 +64,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--stage", choices=[stage.value for stage in Stage], required=True
     )
     retry.add_argument("--limit", type=int)
+    build = sub.add_parser(
+        "build-text",
+        help="Build v3 page text: native/transcoded where valid, layout-aware VLM OCR elsewhere",
+    )
+    build.add_argument("--run-id", type=int)
+    build.add_argument("--limit", type=int, help="Process at most this many documents (pilot)")
+    build.add_argument(
+        "--retry-failed", action="store_true",
+        help="Also retry documents that exhausted their attempts",
+    )
+    build.add_argument("--no-audit", action="store_true", help="Skip the closing quality audit")
+    build.add_argument(
+        "--document-id", action="append", dest="document_ids",
+        help="Process only this document (repeatable); for pilots and targeted reruns",
+    )
+    server = sub.add_parser("ocr-server", help="Manage the vLLM OCR server container")
+    server.add_argument("action", choices=["start", "stop", "status"])
+    reprocess = sub.add_parser(
+        "reprocess",
+        help="Reset a stage and its downstream stages to PENDING for new profiles",
+    )
+    reprocess.add_argument("--run-id", type=int)
+    reprocess.add_argument(
+        "--from-stage", choices=["extraction", "ocr", "normalization"], required=True
+    )
     doctor = sub.add_parser(
         "doctor", help="Check Python, storage, PDF, and OCR prerequisites"
     )
@@ -128,6 +153,41 @@ def _doctor(config) -> tuple[bool, list[str]]:
         else "Standalone Tesseract: not installed (PyMuPDF integrated OCR will be used)"
     )
     return tessdata_ok, messages
+
+
+def _build_text(config, repository, storage, args) -> int:
+    from vn_report_pipeline.textbuild import BuildAborted, TextBuildService
+
+    run_id = _run_id(repository, args.run_id)
+    vlm = config.vlm_ocr
+    service = TextBuildService(config, repository, storage)
+    try:
+        good, bad = service.run(run_id, limit=args.limit, retry_failed=args.retry_failed,
+                                document_ids=args.document_ids)
+    except BuildAborted as error:
+        print(f"STOPPED: {error}\nRerun the same command to resume.", file=sys.stderr)
+        return 2
+    finally:
+        service.close()
+    counts = repository.text_build_counts(run_id, vlm.profile, vlm.max_attempts)
+    print(
+        f"This session: {good} documents built, {bad} failed attempts.\n"
+        f"Run {run_id} {vlm.profile}: {counts['successful']}/{counts['documents']} documents built, "
+        f"{counts['pending']} pending, {counts['failed_retryable']} failed with retries left, "
+        f"{counts['failed_final']} failed permanently; "
+        f"{counts['ocr_pages']:,} of {counts['pages']:,} pages OCR'd."
+    )
+    for failure in repository.text_build_failures(run_id, vlm.profile)[:20]:
+        print(f"  FAILED {failure['document_id']} (attempts {failure['attempts']}): "
+              f"{failure['last_error']}")
+    complete = counts["pending"] == 0 and counts["failed_retryable"] == 0
+    if complete and not args.no_audit and args.limit is None and not args.document_ids:
+        summary = audit_run(config, repository, storage, run_id, text_profile=vlm.profile)
+        print(f"Quality audit: PASS {summary.passed}, WARN {summary.warned}, "
+              f"EXCLUDE {summary.excluded}; report {summary.report_path}")
+    if not complete:
+        print("Work remains; rerun the same command to continue.")
+    return 0 if complete and counts["failed_final"] == 0 else 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -212,6 +272,32 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     good, bad = processing.normalize(run_id, args.limit)
                     repository.finish_run(run_id)
+            elif args.command == "ocr-server":
+                from vn_report_pipeline.textbuild import OcrServer
+
+                server = OcrServer(config.vlm_ocr)
+                if args.action == "start":
+                    server.ensure_running()
+                    print(f"OCR server ready at {config.vlm_ocr.server_url}")
+                elif args.action == "stop":
+                    server.stop()
+                    print("OCR server stopped")
+                else:
+                    healthy = server.healthy()
+                    print(f"OCR server {'ready' if healthy else 'not running'} at "
+                          f"{config.vlm_ocr.server_url}")
+                    return 0 if healthy else 2
+                return 0
+            elif args.command == "build-text":
+                return _build_text(config, repository, storage, args)
+            elif args.command == "reprocess":
+                run_id = _run_id(repository, args.run_id)
+                reset = repository.reset_for_reprocessing(run_id, Stage(args.from_stage))
+                print(
+                    f"Reset {reset} documents from {args.from_stage}; run the "
+                    "remaining stages to produce artifacts for the configured profiles"
+                )
+                return 0
             elif args.command == "run":
                 run_id, _, _ = catalog.catalog(args.start_year, args.end_year)
                 good, bad = download.run(run_id)
