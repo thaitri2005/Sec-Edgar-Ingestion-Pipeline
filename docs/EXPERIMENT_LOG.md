@@ -21,7 +21,7 @@ sampled stored outputs; an independent read-only review of the Vietnam code.
 | SEC clean text | ~50% of 10-K texts had sentences split across lines: HTML source newlines were kept. 1,242 sampled 10-Ks: 894,899 mid-sentence breaks. | `clean-v2` treats HTML source whitespace as spaces: 46,723 breaks (−95%), 0 content loss (non-whitespace char counts within 1%). |
 | SEC encoding | 1 of 3,244 sampled 10-Ks had U+FFFD from non-UTF-8 bytes. | `clean-v2` decodes non-UTF-8 documents as cp1252. |
 | SEC coverage | 1–3% of 10-Ks (mostly banks) put MD&A in Exhibit 13; primary-only extraction dropped it (sample of 2,081). | `clean-v2` appends EX-13 after `<<<EXHIBIT EX-13>>>`. |
-| SEC identity | 8% of sampled 10-Ks have several filers; discovery stores the accession under the lowest CIK in the master index (e.g. ABS trust depositors). No SIC codes in the DB. | New `extract-headers` command and `filing_entities` table (every filer, SIC, state, fiscal year end). |
+| SEC identity | 2.3% of 10-Ks (3,502 of 149,157; an early 2,558-filing sample overstated this at 8%) have several filers; discovery stores the accession under the lowest CIK in the master index (e.g. ABS trust depositors). No SIC codes in the DB. | New `extract-headers` command and `filing_entities` table (every filer, SIC, state, fiscal year end). |
 | SEC failures | 227 clean-text failures; 217 recovered by the already-fixed parser (`process-text --retry-failed`); 10 are blank/stub/image-only. | Retried 2026-11-27. |
 | SEC robustness | Mid-body connection drops ("Response ended prematurely") were not retried; it killed 10-Q discovery run 3. | `SecClient.get_text` retries truncated bodies. |
 | SEC throughput | Work-list queries rescanned finished rows each batch (rate decayed 42→17 filings/s). | Ordinal cursor in `text_processing_items` / `header_pending_items`. |
@@ -133,3 +133,14 @@ verified.
 - Ambiguous OCR syllable joins ("tổchức") remain rare but possible.
 - Decorative title fonts sometimes lose tone marks ("loi cam on").
 - SEC: generate clean-v2 for runs 4 and 6; 2026 10-K discovery for fiscal 2025.
+
+---
+
+## 2026-11-28 — SEC upgrade completed; Vietnam full build started
+
+- 10-K clean-v2: 149,154 built, 3 failed (known blank/stub/image-only filings).
+- Filer headers: 1,085,312 filings, 0 failures. Multiple filers: 10-K 2.3%,
+  10-Q 1.5%, 8-K 1.9%. 98.8% of 10-Ks have an SIC code on the first filer.
+- Vietnam `build-text --run-id 1` started 08:31 local, detached (PID 10484);
+  ~2.1 pages/s while sharing the disk with the SEC job. At 14% (1,978
+  documents) the only failure was BSQ_2019, a truncated source PDF.

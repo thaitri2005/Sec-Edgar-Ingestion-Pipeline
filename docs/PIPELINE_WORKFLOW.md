@@ -366,9 +366,9 @@ The database is `SEC_DATA/metadata/metadata.db`.
 | `filing_entities` | Every registrant in the SEC header: role, position, CIK, name, SIC, state of incorporation, and fiscal year end. |
 
 `filings.cik` is the first registrant for the accession in the master index,
-which lists co-registrants in CIK order. About 8% of sampled 10-Ks have more
-than one filer (asset-backed trusts and depositors, parent and subsidiary
-registrants). Use `filing_entities` for firm-level joins and industry codes.
+which lists co-registrants in CIK order. 2.3% of 10-Ks (3,502), 1.5% of 10-Qs,
+and 1.9% of 8-Ks have more than one filer (asset-backed trusts and depositors,
+parent and subsidiary registrants). Use `filing_entities` for firm-level joins and industry codes.
 
 Filing statuses are:
 
