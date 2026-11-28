@@ -93,3 +93,88 @@ def test_vietnam_quality_excludes_binary_looking_text() -> None:
 
     assert result["status"] == "EXCLUDE"
     assert result["flags"]["encoding_or_binary_garbage"] == 3
+
+
+def test_extract_primary_text_treats_html_source_newlines_as_spaces() -> None:
+    submission = b"""<DOCUMENT><TYPE>10-K<TEXT>
+<html><body><p>We deployed machine
+learning models for fraud
+detection.</p><p>Second paragraph.</p><pre>col1   col2
+1      2</pre></body></html></TEXT></DOCUMENT>"""
+
+    text = extract_primary_text(submission, "10-K")
+
+    assert "We deployed machine learning models for fraud detection." in text
+    assert "Second paragraph." in text
+    assert "col1 col2\n1 2" in text
+
+
+def test_extract_primary_text_keeps_plain_text_layout_and_drops_sgml_tags() -> None:
+    submission = b"""<DOCUMENT><TYPE>10-K<TEXT>
+<PAGE>
+ITEM 1. BUSINESS
+
+The Company makes widgets.
+<TABLE>
+<S>          <C>
+Revenue      100
+</TABLE>
+</TEXT></DOCUMENT>"""
+
+    text = extract_primary_text(submission, "10-K")
+
+    assert "ITEM 1. BUSINESS\n\nThe Company makes widgets." in text
+    assert "Revenue 100" in text
+    assert "<PAGE>" not in text and "<S>" not in text
+
+
+def test_extract_primary_text_decodes_cp1252_legacy_documents() -> None:
+    submission = (
+        b"<DOCUMENT><TYPE>10-K<TEXT><p>The Company\x92s \x93AI\x94 strategy"
+        b"</p></TEXT></DOCUMENT>"
+    )
+
+    text = extract_primary_text(submission, "10-K")
+
+    assert "The Company\u2019s \u201cAI\u201d strategy" in text
+    assert "\ufffd" not in text
+
+
+def test_extract_primary_text_appends_10k_annual_report_exhibit() -> None:
+    submission = b"""<DOCUMENT><TYPE>10-K<TEXT><p>See Exhibit 13 for MD&amp;A.</p></TEXT></DOCUMENT>
+<DOCUMENT><TYPE>EX-13<TEXT><p>Management discussion of operations.</p></TEXT></DOCUMENT>
+<DOCUMENT><TYPE>EX-21<TEXT><p>Subsidiaries list.</p></TEXT></DOCUMENT>"""
+
+    text = extract_primary_text(submission, "10-K")
+    primary, exhibit = text.split("<<<EXHIBIT EX-13>>>")
+
+    assert "See Exhibit 13 for MD&A." in primary
+    assert "Management discussion of operations." in exhibit
+    assert "Subsidiaries" not in text
+    assert "<<<EXHIBIT" not in extract_primary_text(
+        submission.replace(b"10-K<TEXT>", b"10-Q<TEXT>"), "10-Q"
+    )
+
+
+def test_vietnam_quality_ignores_layout_padding_and_isolated_bad_pages() -> None:
+    padded = "Báo cáo thường niên" + " " * 3000 + "hoạt động kinh doanh."
+    body = "Công ty tiếp tục đầu tư và phát triển trong năm tài chính."
+    text = f"<<<PAGE 1>>>\n{padded}\n" + "".join(
+        f"<<<PAGE {number}>>>\n{body}\n" for number in range(2, 41)
+    ) + "<<<PAGE 41>>>\n\n"
+
+    result = inspect_normalized_text(text, expected_pages=41, unresolved_pages=1)
+
+    assert result["status"] == "PASS"
+    assert "extreme_line_length" not in result["flags"]
+    assert result["flags"]["sparse_page"] == 1
+
+
+def test_vietnam_quality_flags_legacy_font_encodings() -> None:
+    vni = "COÂNG TY COÅ PHAÀN GIAO NHAÄN VAÄN TAÛI. Thoâng ñieäp cuûa chuû tòch HÑQT. " * 4
+    text = "".join(f"<<<PAGE {number}>>>\n{vni}\n" for number in range(1, 4))
+
+    result = inspect_normalized_text(text, expected_pages=3)
+
+    assert result["status"] == "EXCLUDE"
+    assert result["flags"]["legacy_vni_encoding"] == 3

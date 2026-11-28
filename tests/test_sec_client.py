@@ -55,3 +55,27 @@ def test_sec_client_does_not_retry_404() -> None:
 
     assert captured.value.status_code == 404
     assert session.calls == 1
+
+
+class BodyResponse(FakeResponse):
+    def __init__(self, body: str | None) -> None:
+        super().__init__(200)
+        self.body = body
+
+    @property
+    def text(self) -> str:
+        if self.body is None:
+            import requests
+
+            raise requests.exceptions.ChunkedEncodingError("Response ended prematurely")
+        return self.body
+
+
+def test_sec_client_get_text_retries_truncated_body() -> None:
+    session = FakeSession([BodyResponse(None), BodyResponse("CIK|Company Name")])
+
+    text, attempts = client_with_session(session).get_text("https://example.test")
+
+    assert text == "CIK|Company Name"
+    assert attempts == 2
+    assert session.calls == 2

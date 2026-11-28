@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 import re
 import time
@@ -16,10 +17,22 @@ from sec_edgar_pipeline.models import Status
 from sec_edgar_pipeline.storage import LocalStorageBackend
 
 
-PROFILE = "clean-v1"
+# clean-v2 differs from clean-v1 in three ways: HTML source line wrapping is
+# treated as ordinary whitespace (v1 kept it, splitting sentences across
+# lines), non-UTF-8 legacy documents are decoded as cp1252, and a 10-K's
+# Exhibit 13 annual report is appended after an <<<EXHIBIT EX-13>>> marker
+# because some registrants incorporate MD&A and business discussion from it.
+PROFILE = "clean-v2"
 _DOCUMENT_RE = re.compile(r"<DOCUMENT>(.*?)</DOCUMENT>", re.IGNORECASE | re.DOTALL)
 _TYPE_RE = re.compile(r"<TYPE>\s*([^\r\n<]+)", re.IGNORECASE)
 _TEXT_RE = re.compile(r"<TEXT>(.*?)</TEXT>", re.IGNORECASE | re.DOTALL)
+# Legacy plain-text filings use SGML-style <PAGE>, <TABLE>, <S> and <C> tags, so
+# the presence of a tag does not by itself mean the document is HTML.
+_HTML_RE = re.compile(
+    r"<(?:html|body|div|p|font|br|span|td|tr|b|i|a)(?:\s[^>]*)?/?>", re.IGNORECASE
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_ANNUAL_REPORT_EXHIBIT = "EX-13"
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +64,7 @@ class _TextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.skip_depth = 0
+        self.pre_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
@@ -69,6 +83,8 @@ class _TextExtractor(HTMLParser):
         if tag in self._SKIP or "display:none" in style or "visibility:hidden" in style:
             self.skip_depth = 1
             return
+        if tag == "pre":
+            self.pre_depth += 1
         if tag in {"td", "th"}:
             self.parts.append("\t")
         elif tag in self._BLOCKS:
@@ -78,16 +94,30 @@ class _TextExtractor(HTMLParser):
         if self.skip_depth:
             self.skip_depth -= 1
             return
-        if tag.lower() in self._BLOCKS:
+        tag = tag.lower()
+        if tag == "pre" and self.pre_depth:
+            self.pre_depth -= 1
+        if tag in self._BLOCKS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self.skip_depth:
-            self.parts.append(data)
+        if self.skip_depth:
+            return
+        # A newline in HTML source is ordinary whitespace; only block elements
+        # and <br> end a line. <pre> keeps its layout.
+        self.parts.append(data if self.pre_depth else _WHITESPACE_RE.sub(" ", data))
+
+
+def _decode(submission: bytes) -> str:
+    try:
+        return submission.decode("utf-8")
+    except UnicodeDecodeError:
+        # Older filings are often Windows-1252 (curly quotes, dashes, NBSP).
+        return submission.decode("cp1252", errors="replace")
 
 
 def extract_primary_text(submission: bytes, filing_type: str) -> str:
-    decoded = submission.decode("utf-8", errors="replace")
+    decoded = _decode(submission)
     matches: list[tuple[str, str]] = []
     for document in _DOCUMENT_RE.findall(decoded):
         type_match = _TYPE_RE.search(document)
@@ -119,14 +149,36 @@ def extract_primary_text(submission: bytes, filing_type: str) -> str:
         available = ", ".join(kind for kind, _ in matches[:10]) or "none"
         raise ValueError(f"Primary {requested} document not found; available types: {available}")
 
-    if re.search(r"</?[A-Za-z][^>]*>", body):
+    text = _normalize(_document_text(body))
+    if requested.startswith("10-K"):
+        exhibit = next(
+            (
+                value
+                for kind, value in matches
+                if kind == _ANNUAL_REPORT_EXHIBIT
+                or kind.startswith(_ANNUAL_REPORT_EXHIBIT + ".")
+            ),
+            None,
+        )
+        if exhibit is not None:
+            try:
+                text += (
+                    f"\n\n<<<EXHIBIT {_ANNUAL_REPORT_EXHIBIT}>>>\n\n"
+                    + _normalize(_document_text(exhibit))
+                )
+            except ValueError:
+                pass
+    return text
+
+
+def _document_text(body: str) -> str:
+    if _HTML_RE.search(body):
         parser = _TextExtractor()
         parser.feed(body)
         parser.close()
-        body = "".join(parser.parts)
-    else:
-        body = re.sub(r"<[^>]+>", " ", body)
-    return _normalize(body)
+        return "".join(parser.parts)
+    # Plain text keeps its line layout; drop SGML tags such as <PAGE> and <S>.
+    return html.unescape(re.sub(r"<[^>]+>", " ", body))
 
 
 def _normalize(text: str) -> str:
@@ -185,15 +237,18 @@ class TextProcessingService:
         started = time.monotonic()
         last_progress = started
         successful = failed = processed = 0
+        last_ordinal = -1
         worker_count = workers or self.config.download.max_workers
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             while processed < target:
                 batch_limit = min(1000, target - processed)
+                # The ordinal cursor keeps each batch from rescanning finished rows.
                 items = self.repository.text_processing_items(
-                    run_id, PROFILE, batch_limit
+                    run_id, PROFILE, batch_limit, last_ordinal
                 )
                 if not items:
                     break
+                last_ordinal = int(items[-1]["ordinal"])
                 self.repository.mark_text_processing_running(
                     [item["accession_number"] for item in items], PROFILE
                 )

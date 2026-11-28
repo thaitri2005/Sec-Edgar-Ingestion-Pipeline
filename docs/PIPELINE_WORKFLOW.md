@@ -89,7 +89,7 @@ Process batches sequentially
        Verify raw artifacts
              |
              v
-       Select primary <DOCUMENT> and create clean-v1 TXT
+       Select primary <DOCUMENT> and create clean-v2 TXT
              |
              v
        Checkpoint processed artifact in SQLite
@@ -276,7 +276,11 @@ report prose: it can contain the primary filing, exhibits, certifications,
 XBRL, XML, and other documents. The implemented `process-text` stage selects
 the `<DOCUMENT>` whose `<TYPE>` matches the filing's actual form, takes its
 `<TEXT>` content, removes hidden inline-XBRL/HTML content and markup, and writes
-versioned UTF-8 text. Feeding the complete TXT directly to a model would mix the
+versioned UTF-8 text. In `clean-v2`, HTML source newlines are treated as spaces
+so each paragraph is one line, plain-text filings keep their layout, non-UTF-8
+legacy documents are decoded as Windows-1252, and a 10-K's `EX-13` annual
+report is appended after an `<<<EXHIBIT EX-13>>>` marker. About 1–3% of 10-Ks
+place MD&A or business discussion in Exhibit 13. Feeding the complete TXT directly to a model would mix the
 primary report with unrelated artifacts. Raw TXT remains immutable, so later
 profiles can be reproduced without redownloading from SEC.
 
@@ -330,7 +334,7 @@ SEC_DATA/
 |   |-- 10-Q/...
 |   `-- 8-K/...
 |-- processed/
-|   `-- text/clean-v1/{base_form}/{cik}/{filing_year}/{accession}.txt
+|   `-- text/clean-v2/{base_form}/{cik}/{filing_year}/{accession}.txt
 |-- metadata/
 |   `-- metadata.db
 |-- logs/
@@ -357,7 +361,14 @@ The database is `SEC_DATA/metadata/metadata.db`.
 | `runs` | Selection, configuration snapshot, lifecycle status, and timestamps. |
 | `run_targets` | Exact selected CIKs, or discovered matching CIKs in all-company mode. |
 | `run_filings` | Stable run membership, ordinal, and batch number. |
-| `processed_artifacts` | Profile, path, checksum, size, status, attempts, and error for derived clean text. |
+| `processed_artifacts` | Profile, path, checksum, size, status, and error for derived clean text. |
+| `filing_headers` | Header-extraction checkpoint per accession. |
+| `filing_entities` | Every registrant in the SEC header: role, position, CIK, name, SIC, state of incorporation, and fiscal year end. |
+
+`filings.cik` is the first registrant for the accession in the master index,
+which lists co-registrants in CIK order. About 8% of sampled 10-Ks have more
+than one filer (asset-backed trusts and depositors, parent and subsidiary
+registrants). Use `filing_entities` for firm-level joins and industry codes.
 
 Filing statuses are:
 
@@ -398,7 +409,8 @@ retained when the other artifact fails, and later retries reuse the valid file.
 | `verify --full-checksum` | Also recalculate and compare SHA-256 checksums. Slower but strongest validation. |
 | `verify --mark-failed` | Mark filings with validation problems as failed. This changes SQLite state. |
 | `retry-failed [--run-id N]` | Reset failed records and process incomplete filings again. |
-| `process-text [--run-id N]` | Produce checkpointed `clean-v1` UTF-8 text from the primary filing document only. |
+| `process-text [--run-id N]` | Produce checkpointed `clean-v2` UTF-8 text from the primary filing document only (plus Exhibit 13 for 10-K). |
+| `extract-headers [--run-id N]` | Record every co-registrant, SIC code, and fiscal year end from the raw TXT header; restart-safe. |
 | `process-text --limit N` | Run a bounded pilot; successful outputs are retained and skipped on restart. |
 | `process-text --retry-failed` | Reset and retry failed clean-text artifacts while retaining successful outputs. |
 
@@ -492,7 +504,7 @@ filings already marked `FAILED`; `retry-failed` performs that reset.
 ### Clean-text processing has failures
 
 Repeating `process-text` resumes pending work and skips successful outputs. To
-reset only failed `clean-v1` rows and retry them:
+reset only failed `clean-v2` rows and retry them:
 
 ```powershell
 .\.venv\Scripts\sec-edgar.exe --config configs\config.yaml process-text `
@@ -586,7 +598,7 @@ files are ignored by Git.
 
 ## 18. Testing and production confidence
 
-The 49-test offline suite covers configuration, index parsing, amendment
+The offline suite covers configuration, index parsing, amendment
 inclusion, CIK normalization, storage validation, SEC retry behavior, batching,
 duplicate avoidance, partial artifact reuse, interrupted-run recovery,
 verification, malformed SGML handling, and clean-text checkpointing. It uses
@@ -601,11 +613,11 @@ current workstation:
 | 4 | 10-Q, 2009–2025 | 375,990 | 375,989 | 1 | `PARTIAL` |
 | 6 | 8-K, 2018–2025 | 560,166 | 560,166 | 0 | `SUCCESS` |
 
-That is 1,085,312 successful acquisitions out of 1,085,314 discovered. Derived
-`clean-v1` output currently contains 149,154 run-2, 375,781 run-4, and 560,150
-run-6 documents. Run 2 has three reviewed non-text/stub clean-text failures;
-run 4 and run 6 still need a failed-only clean-text retry after the current
-parser fix. Successful artifacts remain usable. Treat a new form/range or a
+That is 1,085,312 successful acquisitions out of 1,085,314 discovered; the two
+failures are submissions SEC served as empty files. Derived `clean-v1` output
+contains 149,154 run-2, 375,984 run-4, and 560,164 run-6 documents; the ten
+remaining failures are blank, stub, or image-only primary documents. Run 3 is an
+abandoned 10-Q discovery attempt with no members; run 4 replaced it. Successful artifacts remain usable. Treat a new form/range or a
 material pipeline change as a monitored production change:
 
 - inspect statistics after discovery;

@@ -10,6 +10,7 @@ from pathlib import Path
 from sec_edgar_pipeline.config import ConfigurationError, load_config
 from sec_edgar_pipeline.discovery import DiscoveryService, build_selection
 from sec_edgar_pipeline.downloader import DownloadService, FilingDownloader
+from sec_edgar_pipeline.headers import HeaderExtractionService
 from sec_edgar_pipeline.logging_config import configure_logging, log_event
 from sec_edgar_pipeline.metadata import MetadataRepository
 from sec_edgar_pipeline.models import RunStatus
@@ -69,6 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
     process_parser.add_argument("--workers", type=int)
     process_parser.add_argument("--limit", type=int)
     process_parser.add_argument("--retry-failed", action="store_true")
+    headers_parser = subparsers.add_parser(
+        "extract-headers",
+        help="Record every co-registrant CIK, SIC code, and fiscal year end from SEC headers",
+    )
+    headers_parser.add_argument("--run-id", type=int)
+    headers_parser.add_argument("--workers", type=int, default=4)
     return parser
 
 
@@ -165,6 +172,14 @@ def main(argv: list[str] | None = None) -> int:
                     workers=args.workers,
                     limit=args.limit,
                     retry_failed=args.retry_failed,
+                )
+                print(f"Completed: {good} successful, {bad} failed")
+                return 0 if bad == 0 else 2
+
+            if args.command == "extract-headers":
+                run_id = _resolve_run_id(repository, args.run_id)
+                good, bad = HeaderExtractionService(repository, storage, logger).run(
+                    run_id, workers=args.workers
                 )
                 print(f"Completed: {good} successful, {bad} failed")
                 return 0 if bad == 0 else 2

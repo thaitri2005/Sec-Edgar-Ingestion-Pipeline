@@ -61,11 +61,22 @@ class SecClient:
         return session
 
     def get_text(self, url: str) -> tuple[str, int]:
-        stream_response = self.open_stream(url)
-        try:
-            return stream_response.response.text, stream_response.attempts
-        finally:
-            stream_response.response.close()
+        # open_stream retries only until headers arrive; a connection dropped
+        # while reading the body ("Response ended prematurely") is retried here.
+        total_attempts = self.download_config.retry_limit + 1
+        attempts = 0
+        for body_attempt in range(1, total_attempts + 1):
+            stream_response = self.open_stream(url)
+            attempts += stream_response.attempts
+            try:
+                return stream_response.response.text, attempts
+            except requests.RequestException as error:
+                if body_attempt == total_attempts:
+                    raise SecRequestError(str(error), attempts) from error
+                self._sleep_before_retry(body_attempt, None)
+            finally:
+                stream_response.response.close()
+        raise AssertionError("Retry loop terminated unexpectedly")
 
     def open_stream(self, url: str) -> StreamResponse:
         total_attempts = self.download_config.retry_limit + 1

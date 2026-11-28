@@ -17,7 +17,7 @@ from sec_edgar_pipeline.models import (
 )
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def utc_now() -> str:
@@ -135,6 +135,28 @@ class MetadataRepository:
                 PRIMARY KEY (accession_number, profile)
             );
 
+            CREATE TABLE IF NOT EXISTS filing_headers (
+                accession_number TEXT PRIMARY KEY REFERENCES filings(accession_number) ON DELETE CASCADE,
+                status TEXT NOT NULL,
+                entity_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                last_error TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS filing_entities (
+                accession_number TEXT NOT NULL REFERENCES filings(accession_number) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                cik TEXT NOT NULL,
+                company_name TEXT,
+                sic TEXT,
+                state_of_incorporation TEXT,
+                fiscal_year_end TEXT,
+                PRIMARY KEY (accession_number, position)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_filing_entities_cik ON filing_entities(cik);
+            CREATE INDEX IF NOT EXISTS idx_filing_entities_sic ON filing_entities(sic);
             CREATE INDEX IF NOT EXISTS idx_filings_cik ON filings(cik);
             CREATE INDEX IF NOT EXISTS idx_filings_base_form ON filings(base_form);
             CREATE INDEX IF NOT EXISTS idx_filings_type ON filings(filing_type);
@@ -152,7 +174,9 @@ class MetadataRepository:
             self.connection.execute(
                 "INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,)
             )
-        elif row["version"] == 1:
+        elif row["version"] in {1, 2}:
+            # v2 added processed_artifacts and v3 added filing_headers and
+            # filing_entities; CREATE TABLE IF NOT EXISTS above performs both.
             self.connection.execute(
                 "UPDATE schema_version SET version = ?", (SCHEMA_VERSION,)
             )
@@ -163,10 +187,14 @@ class MetadataRepository:
         self.connection.commit()
 
     def text_processing_items(
-        self, run_id: int, profile: str, limit: int | None = None
+        self,
+        run_id: int,
+        profile: str,
+        limit: int | None = None,
+        after_ordinal: int = -1,
     ) -> list[dict[str, Any]]:
         limit_clause = " LIMIT ?" if limit is not None else ""
-        params: list[Any] = [profile, run_id]
+        params: list[Any] = [profile, run_id, after_ordinal]
         if limit is not None:
             params.append(limit)
         rows = self.connection.execute(
@@ -182,7 +210,7 @@ class MetadataRepository:
             LEFT JOIN processed_artifacts processed
                 ON processed.accession_number=f.accession_number
                 AND processed.profile=?
-            WHERE rf.run_id=? AND f.status='SUCCESS'
+            WHERE rf.run_id=? AND rf.ordinal>? AND f.status='SUCCESS'
               AND COALESCE(processed.status,'PENDING') IN ('PENDING','RUNNING')
             ORDER BY rf.ordinal{limit_clause}
             """,
@@ -274,6 +302,73 @@ class MetadataRepository:
             (profile, run_id),
         ).fetchone()
         return {key: int(row[key] or 0) for key in row.keys()}
+
+    _HEADER_PENDING_SQL = """
+        FROM run_filings rf
+        JOIN filings f ON f.accession_number=rf.accession_number
+        JOIN artifacts source ON source.accession_number=f.accession_number
+            AND source.kind='TXT' AND source.status='SUCCESS'
+        LEFT JOIN filing_headers h ON h.accession_number=f.accession_number
+        WHERE rf.run_id=? AND h.accession_number IS NULL
+    """
+
+    def header_pending_count(self, run_id: int) -> int:
+        row = self.connection.execute(
+            "SELECT COUNT(*) " + self._HEADER_PENDING_SQL, (run_id,)
+        ).fetchone()
+        return int(row[0])
+
+    def header_pending_items(
+        self, run_id: int, limit: int, after_ordinal: int = -1
+    ) -> list[dict[str, Any]]:
+        # The ordinal cursor keeps each batch from rescanning completed rows.
+        rows = self.connection.execute(
+            "SELECT f.accession_number, rf.ordinal, source.local_path AS source_path "
+            + self._HEADER_PENDING_SQL
+            + " AND rf.ordinal > ? ORDER BY rf.ordinal LIMIT ?",
+            (run_id, after_ordinal, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_filing_headers(self, results: Sequence[tuple[str, Sequence[Any], str | None]]) -> None:
+        now = utc_now()
+        with self.connection:
+            for accession, entities, error in results:
+                self.connection.execute(
+                    "DELETE FROM filing_entities WHERE accession_number=?", (accession,)
+                )
+                self.connection.executemany(
+                    """
+                    INSERT INTO filing_entities(
+                        accession_number,position,role,cik,company_name,sic,
+                        state_of_incorporation,fiscal_year_end
+                    ) VALUES(?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        (
+                            accession, entity.position, entity.role, entity.cik,
+                            entity.company_name, entity.sic,
+                            entity.state_of_incorporation, entity.fiscal_year_end,
+                        )
+                        for entity in entities
+                    ),
+                )
+                self.connection.execute(
+                    """
+                    INSERT INTO filing_headers(accession_number,status,entity_count,updated_at,last_error)
+                    VALUES(?,?,?,?,?)
+                    ON CONFLICT(accession_number) DO UPDATE SET
+                        status=excluded.status,entity_count=excluded.entity_count,
+                        updated_at=excluded.updated_at,last_error=excluded.last_error
+                    """,
+                    (
+                        accession,
+                        Status.FAILED if error else Status.SUCCESS,
+                        len(entities),
+                        now,
+                        error,
+                    ),
+                )
 
     def create_run(
         self,
