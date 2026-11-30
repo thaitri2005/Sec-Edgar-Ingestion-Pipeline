@@ -209,14 +209,13 @@ Vietnam quality labels are screening aids:
 | Corpus | Acquisition | Derived text |
 | --- | --- | --- |
 | SEC 10-K, run 2 | 149,157/149,158 acquired | clean-v2: 149,154; 3 blank/stub/image-only filings |
-| SEC 10-Q, run 4 | 375,989/375,990 acquired | clean-v1: 375,984 (clean-v2 not generated) |
-| SEC 8-K, run 6 | 560,166/560,166 acquired | clean-v1: 560,164 (clean-v2 not generated) |
+| SEC 10-Q, run 4 | 375,989/375,990 acquired | clean-v2: 375,984; 5 blank/stub filings |
+| SEC 8-K, run 6 | 560,166/560,166 acquired | clean-v2: 560,164; 2 blank/stub filings |
 | Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | normalize-v1: 13,857, unreliable (see below); text-v3: full build running (started 2026-11-28) |
 
 The remaining clean-text failures produce fewer than 20 non-space characters
 from the primary document and were reviewed as blank, stub, or image-only.
 Filer headers (`filing_entities`) are extracted for all 1,085,312 filings.
-For 10-Q/8-K clean-v2, run `process-text` on runs 4 and 6 (~2 days).
 
 The filing-year ranges end with filings submitted in 2025. Most fiscal-2025
 10-Ks were filed in early 2026, so a 2026 discovery run is needed before the

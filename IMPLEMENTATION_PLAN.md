@@ -12,8 +12,8 @@ internals.
 | Pipeline | Historical scope | Acquisition | NLP-ready output | State |
 | --- | --- | ---: | ---: | --- |
 | SEC 10-K, run 2 | 2009–2025 | 149,157 / 149,158 | 149,154 clean-v2 TXT | Operational |
-| SEC 10-Q, run 4 | 2009–2025 | 375,989 / 375,990 | 375,984 clean TXT | Operational |
-| SEC 8-K, run 6 | 2018–2025 | 560,166 / 560,166 | 560,164 clean TXT | Operational |
+| SEC 10-Q, run 4 | 2009–2025 | 375,989 / 375,990 | 375,984 clean-v2 TXT | Operational |
+| SEC 8-K, run 6 | 2018–2025 | 560,166 / 560,166 | 560,164 clean-v2 TXT | Operational |
 | Vietnam, run 1 | 2008–2025 | 13,884 / 13,884 PDFs | 13,857 normalize-v1 TXT (unreliable) | text-v3 build running |
 
 The Vietnam integrity check passed all 53,497 registered artifacts. Its
@@ -61,15 +61,13 @@ layout therefore keeps both large data roots on `D:` beside the repository.
 
 ### Immediate
 
-1. Optional: generate `clean-v2` for runs 4 and 6 (10-K clean-v2 and all
-   filer headers are done).
-2. Discover and download 2026 10-K filings so fiscal 2025 is covered.
-3. Finish the Vietnam text build v3 (`vn-reports build-text --run-id 1`,
+1. Discover and download 2026 10-K filings so fiscal 2025 is covered.
+2. Finish the Vietnam text build v3 (`vn-reports build-text --run-id 1`,
    running since 2026-11-28; rerun the same command to resume).
-4. Inspect a stratified sample of Vietnam `WARN` and `EXCLUDE` records.
-5. Decide and document research-specific inclusion rules; do not treat every
+3. Inspect a stratified sample of Vietnam `WARN` and `EXCLUDE` records.
+4. Decide and document research-specific inclusion rules; do not treat every
    warning as an exclusion.
-6. Save database backups, config snapshots, code revision, and QA summaries
+5. Save database backups, config snapshots, code revision, and QA summaries
    with each downstream study.
 
 ### Deferred

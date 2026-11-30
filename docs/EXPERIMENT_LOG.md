@@ -144,3 +144,13 @@ verified.
 - Vietnam `build-text --run-id 1` started 08:31 local, detached (PID 10484);
   ~2.1 pages/s while sharing the disk with the SEC job. At 14% (1,978
   documents) the only failure was BSQ_2019, a truncated source PDF.
+
+---
+
+## 2026-11-30 — SEC clean-v2 complete for all forms
+
+- 10-Q clean-v2: 375,984 built, 5 failed; 8-K clean-v2: 560,164 built,
+  2 failed. Same blank/stub filings that fail clean-v1. `clean-v2` is now the
+  NLP text for every SEC form.
+- Vietnam text build at 59% (8,237 documents); its only failures are the four
+  truncated source PDFs (BSQ_2019, HDG_2011, KLB_2019, KSB_2019).

@@ -615,8 +615,9 @@ current workstation:
 
 That is 1,085,312 successful acquisitions out of 1,085,314 discovered; the two
 failures are submissions SEC served as empty files. Derived `clean-v1` output
-contains 149,154 run-2, 375,984 run-4, and 560,164 run-6 documents; the ten
-remaining failures are blank, stub, or image-only primary documents. Run 3 is an
+and `clean-v2` each contain 149,154 run-2, 375,984 run-4, and 560,164 run-6
+documents; the ten remaining failures are blank, stub, or image-only primary
+documents. Run 3 is an
 abandoned 10-Q discovery attempt with no members; run 4 replaced it. Successful artifacts remain usable. Treat a new form/range or a
 material pipeline change as a monitored production change:
 
