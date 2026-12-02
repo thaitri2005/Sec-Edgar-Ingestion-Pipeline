@@ -183,15 +183,26 @@ def _supervise_build(args) -> int:
         command += ["--limit", str(args.limit)]
     if args.no_audit:
         command.append("--no-audit")
-    first_extra = ["--recheck"] if args.recheck else []
+    # --recheck is repeated after a crash (it is idempotent: requeued documents
+    # are no longer SUCCESS); --retry-failed only on the first start.
+    if args.recheck:
+        command.append("--recheck")
+    first_extra: list[str] = []
     for document_id in args.document_ids or []:
         command += ["--document-id", document_id]
     first = command + first_extra + (["--retry-failed"] if args.retry_failed else [])
     crashes = 0
     while True:
+        worker = subprocess.Popen(first if crashes == 0 else command)
         try:
-            code = subprocess.call(first if crashes == 0 else command)
+            code = worker.wait()
         except KeyboardInterrupt:
+            # The worker received the same Ctrl+C; give it time to return its
+            # in-flight documents to PENDING instead of killing it at once.
+            try:
+                worker.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                worker.kill()
             return 130
         if code in {0, 1, 2, 130}:
             return code
@@ -211,7 +222,8 @@ def _build_text(config, repository, storage, args) -> int:
     vlm = config.vlm_ocr
     service = TextBuildService(config, repository, storage)
     if args.recheck:
-        print(f"Recheck queued {service.recheck(run_id)} documents for rebuilding", flush=True)
+        queued = service.recheck(run_id, args.document_ids)
+        print(f"Recheck queued {queued} documents for rebuilding", flush=True)
     try:
         good, bad = service.run(run_id, limit=args.limit, retry_failed=args.retry_failed,
                                 document_ids=args.document_ids)

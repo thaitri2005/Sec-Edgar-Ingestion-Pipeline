@@ -36,6 +36,10 @@ def _add_selection_arguments(parser: argparse.ArgumentParser) -> None:
     cik_group.add_argument("--cik-file", type=Path, help="CSV containing a cik column")
     cik_group.add_argument("--all-ciks", action="store_true", help="Process every discovered CIK")
     parser.add_argument("--new-run", action="store_true", help="Do not resume a matching run")
+    parser.add_argument(
+        "--refresh", action="store_true",
+        help="Re-read the indexes of the latest matching run and add newly published filings",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -209,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.all_ciks,
             )
             discovery = DiscoveryService(config, repository, client, logger)
-            run_id = discovery.discover(selection, force_new=args.new_run)
+            run_id = discovery.discover(selection, force_new=args.new_run, refresh=args.refresh)
             print(f"Run ID: {run_id}")
             if args.command == "discover":
                 return 0

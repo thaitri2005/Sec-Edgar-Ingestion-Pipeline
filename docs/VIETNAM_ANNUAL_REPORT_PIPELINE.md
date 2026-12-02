@@ -59,7 +59,8 @@ crash, reboot, or failure:
 - An OCR-server outage does not spend attempts: the container is restarted and
   the document requeued; if the server cannot recover the run stops and asks
   for a rerun.
-- Ctrl+C stops between page chunks and returns in-flight documents to pending.
+- Ctrl+C stops between page chunks and returns in-flight documents to pending
+  (the supervisor waits up to two minutes for the worker to do so).
 - Only one build-text process can run at a time (lock file in `VN_DATA/tmp`).
 - When every document is finished it writes the quality audit
   `VN_DATA/quality/quality-text-v3/run-1.jsonl`, which adds document-level
@@ -98,11 +99,17 @@ Each JSONL line is one page: `page_number`, `text` (body in reading order;
 tables as tab-separated rows), `furniture` (running headers, footers, page
 numbers kept out of the body), `method` (`native`, `transcoded-tcvn3`,
 `transcoded-vni`, `ocr-vlm`, `blank`, or a `-fallback`/`-preferred` native
-variant), `validity`, `native_validity`, `rotation`, `layout_regions`,
-`fallback_regions` (regions read by Tesseract after the VLM looped), and
-`pdf_engine` (`pymupdf`, `pdfium`, or `pymupdf-repaired` for PDFs whose page
-tree was rebuilt). SQLite table `document_texts` holds per-document status,
-attempts, page-method counts, validity, and paths.
+variant, or `-render-failed` when the page could not be rendered),
+`characters`, `validity`, `native_validity`, `native_method`, `verified` (a
+short text layer over a large image that OCR confirmed), `rotation`,
+`layout_regions`, `fallback_regions` (regions read by Tesseract after the VLM
+looped), `error`, and `pdf_engine` (`pymupdf`, `pdfium`, or `pymupdf-repaired`
+for PDFs whose page tree was rebuilt). SQLite table `document_texts` holds
+per-document status, attempts, page-method counts, validity, and paths.
+
+In the TXT, pages kept from a text layer are reshaped like OCR pages: hard line
+wraps inside a paragraph are joined and bare page numbers at the page edges are
+dropped; table rows with tab-separated cells are left as they are.
 
 ## 1. Objective and outputs
 
@@ -534,6 +541,7 @@ would create ambiguous identifiers and lifecycle rules.
 | `artifacts` | PDF, page JSONL, and TXT metadata and checksums, keyed by profile. |
 | `page_quality` | Per-page extraction method, counts, quality ratios, OCR need, and errors, keyed by profile. |
 | `stage_executions` | Every stage attempt with profile, configuration snapshot, status, and error. |
+| `document_texts` | Text build v3 per document and profile: status, attempts, page-method counts, validity, page JSONL and TXT paths, last error. |
 | `runs` | Dataset selection, configuration snapshot, lifecycle state, and timestamps. |
 | `run_documents` | Stable run membership, ordinal, and batch number. |
 

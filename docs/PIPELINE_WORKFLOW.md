@@ -196,6 +196,18 @@ Repeating an identical selection resumes the latest matching run whose status is
 `SUCCESS` run is not selected for resume. Use `--new-run` only when a separate
 run record is intentional.
 
+A run that includes the current year was discovered from incomplete quarterly
+indexes. After those quarters close, add the filings published since with
+`discover --refresh` (same selection), then `download` the same run ID:
+
+```powershell
+.\.venv\Scripts\sec-edgar.exe --config configs\config.yaml discover `
+  --form 10-K --start-year 2026 --end-year 2026 --all-ciks --refresh
+```
+
+New filings get ordinals after the existing ones and the run returns to
+`PENDING`; filings already present are untouched.
+
 ## 6. Discovery stage
 
 For every year in the inclusive range, discovery requests:
@@ -277,9 +289,11 @@ XBRL, XML, and other documents. The implemented `process-text` stage selects
 the `<DOCUMENT>` whose `<TYPE>` matches the filing's actual form, takes its
 `<TEXT>` content, removes hidden inline-XBRL/HTML content and markup, and writes
 versioned UTF-8 text. In `clean-v2`, HTML source newlines are treated as spaces
-so each paragraph is one line, plain-text filings keep their layout, non-UTF-8
-legacy documents are decoded as Windows-1252, and a 10-K's `EX-13` annual
-report is appended after an `<<<EXHIBIT EX-13>>>` marker. About 1–3% of 10-Ks
+so each paragraph is one line, plain-text filings keep their layout, each
+document is decoded on its own (Windows-1252 when it is not UTF-8), and every
+text part of a 10-K's `EX-13` annual report (`EX-13`, `EX-13.1`, ...) is
+appended after an `<<<EXHIBIT EX-13...>>>` marker; PDF or uuencoded copies are
+skipped. About 1–3% of 10-Ks
 place MD&A or business discussion in Exhibit 13. Feeding the complete TXT directly to a model would mix the
 primary report with unrelated artifacts. Raw TXT remains immutable, so later
 profiles can be reproduced without redownloading from SEC.
@@ -369,6 +383,8 @@ The database is `SEC_DATA/metadata/metadata.db`.
 which lists co-registrants in CIK order. 2.3% of 10-Ks (3,502), 1.5% of 10-Qs,
 and 1.9% of 8-Ks have more than one filer (asset-backed trusts and depositors,
 parent and subsidiary registrants). Use `filing_entities` for firm-level joins and industry codes.
+1.2% of 2009–2025 10-Ks (1,811) have no SIC code on the first filer, mostly
+trusts and funds that are not assigned one.
 
 Filing statuses are:
 
@@ -612,6 +628,7 @@ current workstation:
 | 2 | 10-K, 2009–2025 | 149,158 | 149,157 | 1 | `PARTIAL` |
 | 4 | 10-Q, 2009–2025 | 375,990 | 375,989 | 1 | `PARTIAL` |
 | 6 | 8-K, 2018–2025 | 560,166 | 560,166 | 0 | `SUCCESS` |
+| 7 | 10-K, 2026 (discovered 2026-12-03) | 6,927 | 6,927 | 0 | `SUCCESS` |
 
 That is 1,085,312 successful acquisitions out of 1,085,314 discovered; the two
 failures are submissions SEC served as empty files. Derived `clean-v1` output

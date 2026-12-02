@@ -412,6 +412,18 @@ class MetadataRepository:
             (fingerprint,),
         ).fetchone()
 
+    def latest_run_for_fingerprint(self, fingerprint: str) -> sqlite3.Row | None:
+        return self.connection.execute(
+            "SELECT * FROM runs WHERE selection_fingerprint = ? ORDER BY id DESC LIMIT 1",
+            (fingerprint,),
+        ).fetchone()
+
+    def next_ordinal(self, run_id: int) -> int:
+        row = self.connection.execute(
+            "SELECT COALESCE(MAX(ordinal) + 1, 0) FROM run_filings WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return int(row[0])
+
     def get_run(self, run_id: int) -> sqlite3.Row:
         row = self.connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:

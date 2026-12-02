@@ -76,3 +76,35 @@ def test_failed_discovery_remains_resumable(app_config, logger) -> None:
         run = repository.find_resumable_run(selection.fingerprint)
         assert run is not None
         assert run["status"] == RunStatus.DISCOVERING
+
+
+def test_refresh_appends_newly_published_filings_with_fresh_ordinals(app_config, logger) -> None:
+    later = MASTER_INDEX + (
+        "789019|MICROSOFT CORP|10-K/A|2023-12-01|edgar/data/789019/0000950170-23-099999.txt\n"
+    )
+
+    class Client:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def get_text(self, _url):
+            return self.text, 1
+
+    selection = DiscoverySelection("10-K", 2023, 2023, "ALL", frozenset(), "refresh-fingerprint")
+    with MetadataRepository(app_config.database_path) as repository:
+        repository.initialize()
+        run_id = DiscoveryService(app_config, repository, Client(MASTER_INDEX), logger).discover(selection)
+        repository.set_run_status(run_id, RunStatus.SUCCESS)
+
+        refreshed = DiscoveryService(app_config, repository, Client(later), logger).discover(
+            selection, refresh=True
+        )
+
+        assert refreshed == run_id
+        rows = repository.connection.execute(
+            "SELECT accession_number, ordinal FROM run_filings WHERE run_id=? ORDER BY ordinal",
+            (run_id,),
+        ).fetchall()
+        assert [row["ordinal"] for row in rows] == list(range(len(rows)))
+        assert rows[-1]["accession_number"] == "0000950170-23-099999"
+        assert repository.get_run(run_id)["status"] == RunStatus.PENDING

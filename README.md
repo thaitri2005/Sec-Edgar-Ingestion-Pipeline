@@ -211,17 +211,19 @@ Vietnam quality labels are screening aids:
 | SEC 10-K, run 2 | 149,157/149,158 acquired | clean-v2: 149,154; 3 blank/stub/image-only filings |
 | SEC 10-Q, run 4 | 375,989/375,990 acquired | clean-v2: 375,984; 5 blank/stub filings |
 | SEC 8-K, run 6 | 560,166/560,166 acquired | clean-v2: 560,164; 2 blank/stub filings |
-| Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | normalize-v1: 13,857, unreliable (see below); text-v3: 13,880 built (4 truncated source PDFs); audit PASS 13,187, WARN 686, EXCLUDE 11 |
+| SEC 10-K 2026, run 7 | 6,927/6,927 acquired | clean-v2: 6,927 (5,886 fiscal 2025) |
+| Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | normalize-v1: 13,857, unreliable (see below); text-v3: 13,880 built (4 truncated source PDFs); audit PASS 13,180, WARN 693, EXCLUDE 11 |
 
 The remaining clean-text failures produce fewer than 20 non-space characters
 from the primary document and were reviewed as blank, stub, or image-only.
 Filer headers (`filing_entities`) are extracted for all 1,085,312 filings.
 
-The filing-year ranges end with filings submitted in 2025. Most fiscal-2025
-10-Ks were filed in early 2026, so a 2026 discovery run is needed before the
-corpus covers fiscal 2025. The Vietnam run remains `PARTIAL` because 26 source
-PDFs are malformed and one isolated OCR worker crashed; those failures are
-recorded rather than silently omitted.
+Run 7 adds 10-Ks filed in 2026 (mostly fiscal 2025). It was discovered on
+2026-12-03 from incomplete Q4 indexes; after the year closes, run
+`discover ... --refresh` and `download` for run 7 (see the SEC runbook).
+
+Four Vietnam PDFs (BSQ_2019, HDG_2011, KLB_2019, KSB_2019) are truncated in the
+Zenodo source and have no text; they are recorded as failed, not omitted.
 
 ## Safety and maintenance
 

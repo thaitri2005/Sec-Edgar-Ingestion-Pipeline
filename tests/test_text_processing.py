@@ -178,3 +178,39 @@ def test_vietnam_quality_flags_legacy_font_encodings() -> None:
 
     assert result["status"] == "EXCLUDE"
     assert result["flags"]["legacy_vni_encoding"] == 3
+
+
+def test_extract_primary_text_appends_every_text_ex13_part_and_skips_pdf_copies() -> None:
+    submission = b"""<DOCUMENT><TYPE>10-K<TEXT><p>See the annual report to shareholders.</p></TEXT></DOCUMENT>
+<DOCUMENT><TYPE>EX-13<FILENAME>ar.pdf<TEXT><PDF>
+begin 644 ar.pdf
+M)5!$1BTQ+C0*
+</PDF></TEXT></DOCUMENT>
+<DOCUMENT><TYPE>EX-13.1<TEXT><p>Letter to shareholders.</p></TEXT></DOCUMENT>
+<DOCUMENT><TYPE>EX-13.2<TEXT><p>Management discussion.</p></TEXT></DOCUMENT>"""
+
+    text = extract_primary_text(submission, "10-K")
+
+    assert "<<<EXHIBIT EX-13.1>>>" in text and "<<<EXHIBIT EX-13.2>>>" in text
+    assert text.index("Letter to shareholders") < text.index("Management discussion")
+    assert "begin 644" not in text and "<<<EXHIBIT EX-13>>>" not in text
+
+
+def test_extract_primary_text_decodes_each_document_separately() -> None:
+    submission = (
+        "<DOCUMENT><TYPE>10-K<TEXT><p>The Company\u2019s AI strategy covers fraud detection."
+        "</p></TEXT></DOCUMENT>".encode()
+        + b"<DOCUMENT><TYPE>EX-99<TEXT><p>legacy \x92quote\x92</p></TEXT></DOCUMENT>"
+    )
+
+    assert "Company\u2019s AI strategy" in extract_primary_text(submission, "10-K")
+
+
+def test_hidden_void_element_does_not_swallow_following_text() -> None:
+    submission = b"""<DOCUMENT><TYPE>10-K<TEXT><html><body>
+<p>Before.<img src="x.gif" style="display:none"> Visible after image.</p>
+<p>Next paragraph.</p></body></html></TEXT></DOCUMENT>"""
+
+    text = extract_primary_text(submission, "10-K")
+
+    assert "Visible after image." in text and "Next paragraph." in text

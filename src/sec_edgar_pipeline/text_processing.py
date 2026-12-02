@@ -19,13 +19,15 @@ from sec_edgar_pipeline.storage import LocalStorageBackend
 
 # clean-v2 differs from clean-v1 in three ways: HTML source line wrapping is
 # treated as ordinary whitespace (v1 kept it, splitting sentences across
-# lines), non-UTF-8 legacy documents are decoded as cp1252, and a 10-K's
-# Exhibit 13 annual report is appended after an <<<EXHIBIT EX-13>>> marker
+# lines), each document is decoded on its own (cp1252 when not UTF-8), and a 10-K's
+# Exhibit 13 parts (PDF copies skipped) follow <<<EXHIBIT EX-13...>>> markers
 # because some registrants incorporate MD&A and business discussion from it.
 PROFILE = "clean-v2"
-_DOCUMENT_RE = re.compile(r"<DOCUMENT>(.*?)</DOCUMENT>", re.IGNORECASE | re.DOTALL)
-_TYPE_RE = re.compile(r"<TYPE>\s*([^\r\n<]+)", re.IGNORECASE)
 _TEXT_RE = re.compile(r"<TEXT>(.*?)</TEXT>", re.IGNORECASE | re.DOTALL)
+_DOCUMENT_BYTES_RE = re.compile(rb"<DOCUMENT>(.*?)</DOCUMENT>", re.IGNORECASE | re.DOTALL)
+_TYPE_BYTES_RE = re.compile(rb"<TYPE>\s*([^\r\n<]+)", re.IGNORECASE)
+_TEXT_BYTES_RE = re.compile(rb"<TEXT>(.*?)</TEXT>", re.IGNORECASE | re.DOTALL)
+_FILENAME_RE = re.compile(rb"<FILENAME>\s*([^\r\n<]+)", re.IGNORECASE)
 # Legacy plain-text filings use SGML-style <PAGE>, <TABLE>, <S> and <C> tags, so
 # the presence of a tag does not by itself mean the document is HTML.
 _HTML_RE = re.compile(
@@ -81,7 +83,10 @@ class _TextExtractor(HTMLParser):
         attributes = {key.lower(): value or "" for key, value in attrs}
         style = attributes.get("style", "").replace(" ", "").lower()
         if tag in self._SKIP or "display:none" in style or "visibility:hidden" in style:
-            self.skip_depth = 1
+            # A hidden void element (<img style="display:none">) has no end tag;
+            # skipping from it would swallow the following visible text.
+            if tag not in self._VOID:
+                self.skip_depth = 1
             return
         if tag == "pre":
             self.pre_depth += 1
@@ -108,24 +113,35 @@ class _TextExtractor(HTMLParser):
         self.parts.append(data if self.pre_depth else _WHITESPACE_RE.sub(" ", data))
 
 
-def _decode(submission: bytes) -> str:
+def _decode(data: bytes) -> str:
     try:
-        return submission.decode("utf-8")
+        return data.decode("utf-8")
     except UnicodeDecodeError:
         # Older filings are often Windows-1252 (curly quotes, dashes, NBSP).
-        return submission.decode("cp1252", errors="replace")
+        return data.decode("cp1252", errors="replace")
+
+
+def _is_binary_copy(document: bytes) -> bool:
+    """A PDF or uuencoded copy of a document, not its text."""
+    filename = _FILENAME_RE.search(document)
+    if filename and filename.group(1).strip().lower().endswith(b".pdf"):
+        return True
+    text = _TEXT_BYTES_RE.search(document)
+    head = (text.group(1) if text else document)[:200].lstrip().lower()
+    return head.startswith((b"<pdf>", b"begin 6", b"%pdf"))
 
 
 def extract_primary_text(submission: bytes, filing_type: str) -> str:
-    decoded = _decode(submission)
     matches: list[tuple[str, str]] = []
-    for document in _DOCUMENT_RE.findall(decoded):
-        type_match = _TYPE_RE.search(document)
-        if not type_match:
+    # Each document is decoded on its own: a cp1252 exhibit must not force a
+    # UTF-8 primary document through cp1252 (which would produce mojibake).
+    for document in _DOCUMENT_BYTES_RE.findall(submission):
+        type_match = _TYPE_BYTES_RE.search(document)
+        if not type_match or _is_binary_copy(document):
             continue
-        document_type = type_match.group(1).strip().upper()
-        text_match = _TEXT_RE.search(document)
-        body = text_match.group(1) if text_match else document
+        document_type = type_match.group(1).decode("latin-1").strip().upper()
+        text_match = _TEXT_BYTES_RE.search(document)
+        body = _decode(text_match.group(1) if text_match else document)
         matches.append((document_type, body))
     requested = filing_type.strip().upper()
     body = next((value for kind, value in matches if kind == requested), None)
@@ -151,23 +167,14 @@ def extract_primary_text(submission: bytes, filing_type: str) -> str:
 
     text = _normalize(_document_text(body))
     if requested.startswith("10-K"):
-        exhibit = next(
-            (
-                value
-                for kind, value in matches
-                if kind == _ANNUAL_REPORT_EXHIBIT
-                or kind.startswith(_ANNUAL_REPORT_EXHIBIT + ".")
-            ),
-            None,
-        )
-        if exhibit is not None:
-            try:
-                text += (
-                    f"\n\n<<<EXHIBIT {_ANNUAL_REPORT_EXHIBIT}>>>\n\n"
-                    + _normalize(_document_text(exhibit))
-                )
-            except ValueError:
-                pass
+        # Banks often split the annual report into EX-13.1, EX-13.2, ...;
+        # append every text part in filing order.
+        for kind, exhibit in matches:
+            if kind == _ANNUAL_REPORT_EXHIBIT or kind.startswith(_ANNUAL_REPORT_EXHIBIT + "."):
+                try:
+                    text += f"\n\n<<<EXHIBIT {kind}>>>\n\n" + _normalize(_document_text(exhibit))
+                except ValueError:
+                    continue
     return text
 
 

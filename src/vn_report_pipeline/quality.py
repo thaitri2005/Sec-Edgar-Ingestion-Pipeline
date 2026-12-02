@@ -150,6 +150,11 @@ def audit_run(
         for row in repository.artifacts_for_run(run_id)
         if row["kind"] == ArtifactKind.TEXT and row["profile"] == profile
     }
+    if text_profile:
+        # A requeued document that then failed still has its old TXT on disk;
+        # only documents whose current build succeeded are audited as text.
+        built = {row["document_id"] for row in repository.text_build_successes(run_id, profile)}
+        artifacts = {key: value for key, value in artifacts.items() if key in built}
     # For a v3 text build every downloaded document is audited: one without
     # text (failed permanently) is reported as EXCLUDE, not silently omitted.
     documents = [

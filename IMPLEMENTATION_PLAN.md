@@ -1,6 +1,6 @@
 # Data Pipeline Implementation Status
 
-Last updated: 2026-09-24
+Last updated: 2026-12-03
 
 This file is the project-level status record. Use the [README](README.md) for
 commands, the [SEC runbook](docs/PIPELINE_WORKFLOW.md) for SEC internals, and
@@ -14,11 +14,12 @@ internals.
 | SEC 10-K, run 2 | 2009–2025 | 149,157 / 149,158 | 149,154 clean-v2 TXT | Operational |
 | SEC 10-Q, run 4 | 2009–2025 | 375,989 / 375,990 | 375,984 clean-v2 TXT | Operational |
 | SEC 8-K, run 6 | 2018–2025 | 560,166 / 560,166 | 560,164 clean-v2 TXT | Operational |
+| SEC 10-K, run 7 | 2026 | 6,927 / 6,927 | 6,927 clean-v2 TXT | Refresh after 2026 closes |
 | Vietnam, run 1 | 2008–2025 | 13,884 / 13,884 PDFs | 13,857 normalize-v1 TXT (unreliable) | text-v3: 13,880 built |
 
-The Vietnam integrity check passed all 53,497 registered artifacts. Its
-`quality-v1` audit classified 1,452 documents as `PASS`, 11,041 as `WARN`, and
-1,364 as `EXCLUDE`. These labels do not alter source or derived artifacts.
+Vietnam `text-v3` is the research text: 13,880 of 13,884 reports, audited
+`PASS` 13,180, `WARN` 693, `EXCLUDE` 11 (labels do not alter artifacts). The
+earlier `normalize-v1` text and `quality-v1` labels are superseded.
 
 ## Delivered architecture
 
@@ -61,7 +62,8 @@ layout therefore keeps both large data roots on `D:` beside the repository.
 
 ### Immediate
 
-1. Discover and download 2026 10-K filings so fiscal 2025 is covered.
+1. After 2026 closes: `discover --refresh` and `download` run 7 for 10-Ks filed
+   late in 2026.
 2. Inspect a stratified sample of Vietnam `WARN` and `EXCLUDE` records.
 3. Decide and document research-specific inclusion rules; do not treat every
    warning as an exclusion.

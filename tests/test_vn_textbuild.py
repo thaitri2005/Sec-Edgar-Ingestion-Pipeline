@@ -266,7 +266,16 @@ def test_supervisor_restarts_crashed_worker_without_resetting_attempts(monkeypat
 
     calls = []
     codes = iter([0xC0000374, 0])
-    monkeypatch.setattr(subprocess, "call", lambda command: calls.append(command) or next(codes))
+
+    class FakeWorker:
+        def __init__(self, command) -> None:
+            calls.append(command)
+            self.code = next(codes)
+
+        def wait(self, timeout=None):
+            return self.code
+
+    monkeypatch.setattr(subprocess, "Popen", FakeWorker)
     monkeypatch.setattr("time.sleep", lambda _: None)
     args = argparse.Namespace(config=Path("c.yaml"), run_id=1, limit=None, no_audit=False,
                               document_ids=None, retry_failed=True, recheck=False)
@@ -309,3 +318,26 @@ def test_rebuild_reuses_previous_ocr_pages(setup) -> None:
 
     assert _service(setup, second).run(1) == (2, 0)
     assert second.pages == 0  # blank and scan pages reused, native re-extracted
+
+
+def test_unwrap_native_joins_paragraph_wraps_and_drops_edge_page_numbers() -> None:
+    from vn_report_pipeline.textbuild import unwrap_native
+
+    page = (
+        "12\nBÁO CÁO THƯỜNG NIÊN\nCông ty tiếp tục đầu tư vào\nhệ thống quản trị và\n"
+        "phát triển nguồn nhân lực.\n- mở rộng thị trường\n- tăng doanh thu\n"
+        "Doanh thu\t100\t200\n- 13 -"
+    )
+    assert unwrap_native(page) == (
+        "\nBÁO CÁO THƯỜNG NIÊN\nCông ty tiếp tục đầu tư vào hệ thống quản trị và "
+        "phát triển nguồn nhân lực.\n- mở rộng thị trường\n- tăng doanh thu\n"
+        "Doanh thu\t100\t200\n"
+    )
+
+
+def test_verified_native_page_is_not_reused_once_rules_reject_it(setup) -> None:
+    from vn_report_pipeline.textbuild import _is_native_method
+
+    assert _is_native_method("native") and _is_native_method("transcoded-vni")
+    assert not _is_native_method("native-fallback")
+    assert not _is_native_method("transcoded-vni-render-failed")

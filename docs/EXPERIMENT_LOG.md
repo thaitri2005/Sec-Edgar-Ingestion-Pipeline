@@ -206,3 +206,38 @@ were OCR'd. Audit: PASS 13,187, WARN 686, EXCLUDE 11.
 - Accepted limitations: pages that are photos, ads, or section dividers produce
   no text (layout treats their display text as part of the picture); about
   2,700 U+FFFD characters remain across 730k pages.
+
+---
+
+## 2026-12-03 — Fiscal 2025 10-Ks and whole-system recheck
+
+**2026 10-K run (run 7).** 6,927 filings discovered on 2026-12-03 (Q1 5,253,
+Q2 993, Q3 424, Q4 to date 257), all acquired (one HTTP 502 retried), verified,
+clean-v2 text and headers built. Report periods: 5,886 fiscal 2025, 982 fiscal
+2026, 58 earlier. Q4 was incomplete at discovery; `discover --refresh` (new)
+appends later filings to the same run.
+
+**Integrity.** Vietnam full-checksum verify: 13,884/13,884 documents
+consistent. SEC: all 1,085,302 clean-v2 files present with recorded sizes; a
+1,500-filing sample per form had no empty output, HTML residue, or control
+characters (one U+FFFD in the 10-K sample). All 27,760 text-v3 artifacts match.
+
+**Independent review findings fixed:**
+
+- SEC: only the first EX-13 part was appended and a PDF copy could be appended
+  as garbage → all text parts appended, binary copies skipped; one cp1252
+  exhibit forced the whole submission through cp1252 → per-document decoding;
+  a hidden void element (`<img style="display:none">`) swallowed following
+  text; discovery ordinals advanced for already-present filings, so a replay
+  could silently drop new ones → ordinals assigned to new filings only.
+  Affected clean-v2 filings (10-Ks with EX-13, filings with mojibake) are
+  re-extracted.
+- Vietnam: native pages were hard-wrapped (median 31 characters per line) with
+  inline page numbers, unlike OCR pages → paragraph joins and edge page-number
+  removal (median 60), applied with `--renormalize`; audit then PASS 13,180,
+  WARN 693, EXCLUDE 11. Also: supervisor Ctrl+C now lets the worker release its
+  rows; verified native records and render failures are no longer reused when
+  rules change; recheck takes the run lock, requeues in batches, honours
+  `--document-id`, survives a crash, and measures image coverage on PDFium;
+  the audit ignores stale TXT of requeued documents that failed; five
+  consecutive generation failures on a healthy-looking server abort the run.

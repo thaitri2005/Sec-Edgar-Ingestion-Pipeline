@@ -184,9 +184,17 @@ class DiscoveryService:
         self.client = client
         self.logger = logger
 
-    def discover(self, selection: DiscoverySelection, force_new: bool = False) -> int:
-        existing = None if force_new else self.repository.find_resumable_run(selection.fingerprint)
-        if existing is not None and existing["status"] != RunStatus.DISCOVERING:
+    def discover(
+        self, selection: DiscoverySelection, force_new: bool = False, refresh: bool = False
+    ) -> int:
+        """Discover filings for a selection. ``refresh`` re-reads the indexes of
+        the latest matching run (any status) and appends filings published since,
+        e.g. a current-year run rediscovered after the year closes."""
+        if refresh and not force_new:
+            existing = self.repository.latest_run_for_fingerprint(selection.fingerprint)
+        else:
+            existing = None if force_new else self.repository.find_resumable_run(selection.fingerprint)
+        if existing is not None and existing["status"] != RunStatus.DISCOVERING and not refresh:
             log_event(
                 self.logger,
                 logging.INFO,
@@ -206,7 +214,9 @@ class DiscoveryService:
                 self.config.snapshot(),
             )
         )
-        ordinal = 0
+        # Ordinals are assigned only to filings new to the run, continuing after
+        # the existing ones, so a replay or refresh never collides with them.
+        ordinal = self.repository.next_ordinal(run_id)
         discovered = 0
         current_year = datetime.now(UTC).year
         current_quarter = ((datetime.now(UTC).month - 1) // 3) + 1
@@ -241,8 +251,8 @@ class DiscoveryService:
                         )
                         if selection.cik_mode == "ALL":
                             self.repository.add_run_targets(run_id, (filing.cik,))
-                        ordinal += 1
                         if inserted:
+                            ordinal += 1
                             discovered += 1
                             quarter_count += 1
                     self.repository.connection.commit()
@@ -257,7 +267,11 @@ class DiscoveryService:
                         discovered=quarter_count,
                         request_attempts=attempts,
                     )
-            self.repository.complete_discovery(run_id)
+            if refresh and existing is not None and existing["status"] != RunStatus.DISCOVERING:
+                if discovered:
+                    self.repository.set_run_status(run_id, RunStatus.PENDING)
+            else:
+                self.repository.complete_discovery(run_id)
         except Exception as error:
             self.repository.set_run_status(run_id, RunStatus.DISCOVERING, str(error))
             raise
