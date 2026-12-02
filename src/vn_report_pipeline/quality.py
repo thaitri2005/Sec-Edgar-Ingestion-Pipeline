@@ -38,6 +38,7 @@ def inspect_normalized_text(
     text: str,
     expected_pages: int | None,
     unresolved_pages: int = 0,
+    check_line_length: bool = True,
 ) -> dict[str, Any]:
     matches = list(_PAGE_MARKER.finditer(text))
     pages = [
@@ -72,7 +73,9 @@ def inspect_normalized_text(
         if len(tokens) >= 20 and single > 0.40:
             flags["fragmented_tokens"] += 1
             page_bad = True
-        if longest_line > 500:
+        # v1 text kept layout padding, where a 500+ character line meant
+        # scrambled columns. text-v3 writes one paragraph per line by design.
+        if check_line_length and longest_line > 500:
             flags["extreme_line_length"] += 1
             page_bad = True
             if longest_line > 2000:
@@ -189,6 +192,7 @@ def audit_run(
                 text,
                 int(document["page_count"]) if document["page_count"] is not None else None,
                 0 if text_profile else int(document["low_quality_pages"] or 0),
+                check_line_length=not text_profile,
             )
             if text_profile:
                 _apply_validity(result, text)

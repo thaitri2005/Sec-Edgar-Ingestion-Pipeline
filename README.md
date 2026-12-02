@@ -195,7 +195,7 @@ end) instead of relying on `filings.cik` alone.
 **Do not use Vietnam `normalize-v1` text for NLP.** v1 extraction scrambled
 OCR pages (48% of all pages) out of reading order and kept legacy TCVN3/VNI font
 text. Use the `text-v3` output of `build-text` (see the Vietnam runbook);
-`processed/text/text-v3/` holds the documents built so far.
+`processed/text/text-v3/` holds the finished corpus.
 
 Vietnam quality labels are screening aids:
 
@@ -211,7 +211,7 @@ Vietnam quality labels are screening aids:
 | SEC 10-K, run 2 | 149,157/149,158 acquired | clean-v2: 149,154; 3 blank/stub/image-only filings |
 | SEC 10-Q, run 4 | 375,989/375,990 acquired | clean-v2: 375,984; 5 blank/stub filings |
 | SEC 8-K, run 6 | 560,166/560,166 acquired | clean-v2: 560,164; 2 blank/stub filings |
-| Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | normalize-v1: 13,857, unreliable (see below); text-v3: full build running (started 2026-11-28) |
+| Vietnam, run 1 | 13,884/13,884 PDFs; all 53,497 artifacts verified | normalize-v1: 13,857, unreliable (see below); text-v3: 13,880 built (4 truncated source PDFs); audit PASS 13,187, WARN 686, EXCLUDE 11 |
 
 The remaining clean-text failures produce fewer than 20 non-space characters
 from the primary document and were reviewed as blank, stub, or image-only.

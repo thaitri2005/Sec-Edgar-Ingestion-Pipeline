@@ -220,3 +220,92 @@ def test_nested_layout_regions_are_read_once() -> None:
     picture = Region("image", (0, 500, 1000, 900), 0.95, 3)
     caption = Region("figure_title", (20, 520, 900, 560), 0.8, 4)
     assert _deduplicate([outer, inner, picture, caption]) == [outer, picture, caption]
+
+
+def test_documents_in_flight_at_a_crash_rerun_alone_first(setup) -> None:
+    import threading
+
+    config, repository, storage = setup
+    repository.connection.execute(
+        "INSERT INTO document_texts(document_id,profile,status,attempts) "
+        "VALUES('BBB_2010_y','text-v3','RUNNING',1)"
+    )
+    repository.connection.commit()
+    active, peak, order = 0, 0, []
+    lock = threading.Lock()
+
+    class Tracking(FakeRecognizer):
+        def recognize_pages(self, images):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                return super().recognize_pages(images)
+            finally:
+                with lock:
+                    active -= 1
+
+    service = _service(setup, Tracking())
+    original = service._process_document
+
+    def process(item):
+        order.append(item["document_id"])
+        return original(item)
+
+    service._process_document = process
+    assert service.run(1) == (2, 0)
+    assert order[0] == "BBB_2010_y" and peak == 1
+
+
+def test_supervisor_restarts_crashed_worker_without_resetting_attempts(monkeypatch) -> None:
+    import argparse
+    import subprocess
+
+    from vn_report_pipeline import cli
+
+    calls = []
+    codes = iter([0xC0000374, 0])
+    monkeypatch.setattr(subprocess, "call", lambda command: calls.append(command) or next(codes))
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    args = argparse.Namespace(config=Path("c.yaml"), run_id=1, limit=None, no_audit=False,
+                              document_ids=None, retry_failed=True, recheck=False)
+
+    assert cli._supervise_build(args) == 0
+    assert len(calls) == 2
+    assert "--retry-failed" in calls[0] and "--retry-failed" not in calls[1]
+    assert "--worker" in calls[1]
+
+
+def test_native_layer_with_stripped_diacritics_is_sent_to_ocr() -> None:
+    from vn_report_pipeline.config import VlmOcrConfig
+    from vn_report_pipeline.textbuild import native_candidate
+
+    stripped = ("Cong ty co phan thuc pham Cholimex dinh huong phat trien cac muc tieu "
+                "chu yeu cua cong ty trong nam tai chinh va ke hoach kinh doanh. ") * 3
+    proper = ("Công ty cổ phần thực phẩm Cholimex định hướng phát triển các mục tiêu "
+              "chủ yếu của công ty trong năm tài chính và kế hoạch kinh doanh. ") * 3
+
+    assert native_candidate(stripped, VlmOcrConfig())[3] is False
+    assert native_candidate(proper, VlmOcrConfig())[3] is True
+
+
+def test_short_text_over_large_image_uses_ocr_only_when_it_reads_more() -> None:
+    from vn_report_pipeline.textbuild import choose_verified, needs_verification
+
+    stamp = "Digitally signed by CÔNG TY CỔ PHẦN MAY THANH TRÌ"
+    assert needs_verification(stamp, 0.95) and not needs_verification(stamp, 0.2)
+    letter = PageOcr(body=stamp + " " + VIETNAMESE * 8, furniture=[])
+    assert choose_verified((stamp, "native", 1.0), letter)[1] == "ocr-vlm"
+    same = PageOcr(body=stamp, furniture=[])
+    assert choose_verified((stamp, "native", 1.0), same)[:2] == (stamp, "native")
+
+
+def test_rebuild_reuses_previous_ocr_pages(setup) -> None:
+    config, repository, storage = setup
+    assert _service(setup, FakeRecognizer()).run(1) == (2, 0)
+    repository.requeue_text_build(1, "text-v3", ["AAA_2010_x", "BBB_2010_y"])
+    second = FakeRecognizer()
+
+    assert _service(setup, second).run(1) == (2, 0)
+    assert second.pages == 0  # blank and scan pages reused, native re-extracted

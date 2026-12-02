@@ -82,12 +82,12 @@ class VlmOcrConfig:
     container_name: str = "vn-ocr-vllm"
     host_port: int = 8765
     gpu_memory_utilization: float = 0.80
-    max_num_seqs: int = 128
+    max_num_seqs: int = 192
     dpi: int = 200
     max_page_pixels: int = 16_000_000
-    documents_in_flight: int = 3
-    pages_per_chunk: int = 8
-    region_concurrency: int = 96
+    documents_in_flight: int = 6
+    pages_per_chunk: int = 12
+    region_concurrency: int = 160
     max_attempts: int = 3
     # A native page is kept when it has this many non-space characters and at
     # least this share of its scored tokens are valid Vietnamese syllables.

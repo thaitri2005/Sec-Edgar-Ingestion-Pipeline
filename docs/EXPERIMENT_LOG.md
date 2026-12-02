@@ -154,3 +154,55 @@ verified.
   NLP text for every SEC form.
 - Vietnam text build at 59% (8,237 documents); its only failures are the four
   truncated source PDFs (BSQ_2019, HDG_2011, KLB_2019, KSB_2019).
+
+---
+
+## 2026-11-30 – 2026-12-03 — Full Vietnam text build and post-build fixes
+
+**Throughput tuning.** With 3 documents in flight the GPU idled between page
+chunks (median 82% busy, minimum 39%). Raising documents in flight 3→6, pages
+per chunk 8→12, region requests 96→160, and vLLM sequences 128→192 lifted OCR
+from 1.17 to 1.46 pages/s. These are now the defaults.
+
+**Native crash handling.** SSH_2024 corrupts the heap inside MuPDF
+(0xC0000374), killing the process (the same file crashed the v1 Tesseract
+stage). Added: `build-text` supervises a worker process and restarts it after a
+crash; documents in flight at a crash are re-run one at a time first, so only
+the culprit spends attempts; such documents, and any whose previous build used
+PDFium, are read through PDFium instead of MuPDF. SSH_2024 builds via PDFium.
+Two later crashes healed without intervention.
+
+**Audit gaps found after the first full pass** (PASS 3,963 / WARN 9,523 /
+EXCLUDE 398):
+
+1. `extreme_line_length` flagged 9,224 documents: v3 writes one paragraph per
+   line, so the v1 padding check no longer applies. Disabled for text-v3.
+2. Old embedded OCR layers with stripped diacritics ("Cong ty co phan") passed
+   syllable validity, because toneless syllables are well-formed. Native text
+   must now also pass the legacy/diacritics detector. 975 documents affected.
+3. Short text layers over large images: a digital-signature stamp over a
+   scanned letter, or a heading over a table pasted as an image. In a sample of
+   40 such pages OCR found more than twice the text on 15. Native pages under
+   800 characters with ≥50% image coverage are now also OCR'd; OCR is kept only
+   if it reads ≥1.3× the characters and is valid.
+4. Wingdings/Symbol bullets appeared as private-use code points (117k in 2,137
+   documents); normalization maps them to "•".
+
+`build-text --recheck` re-tests built documents against current rules and
+requeues failures (6,340 documents for item 3, 975 for item 2). Rebuilds reuse
+the previous OCR result of every page that went through OCR before, so only
+newly routed pages use the GPU: 180k pages were not re-OCR'd, and 7,124
+documents rebuilt in about 10 hours instead of an estimated 2 days.
+`build-text --renormalize` rewrites TXT from page JSONL without OCR.
+
+**Final result:** 13,880 of 13,884 documents built (BSQ_2019, HDG_2011,
+KLB_2019, KSB_2019 are truncated in the source). 730,374 pages, of which 398,214
+were OCR'd. Audit: PASS 13,187, WARN 686, EXCLUDE 11.
+
+- WARN: median validity 0.998; mostly financial-table pages (symbols/numbers),
+  plus 172 documents with a very degraded scan the model read without tone marks.
+- EXCLUDE: the 4 missing documents and 7 low-validity documents (mostly
+  page-tree-repaired PDFs with legacy fonts).
+- Accepted limitations: pages that are photos, ads, or section dividers produce
+  no text (layout treats their display text as part of the picture); about
+  2,700 U+FFFD characters remain across 730k pages.

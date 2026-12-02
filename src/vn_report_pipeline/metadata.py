@@ -729,7 +729,8 @@ class MetadataRepository:
         with attempts left, in stable run order."""
         rows = self.connection.execute(
             """SELECT d.document_id,d.ticker,d.report_year,d.page_count,pdf.local_path AS pdf_path,
-            t.status AS text_status,COALESCE(t.attempts,0) AS attempts
+            t.status AS text_status,COALESCE(t.attempts,0) AS attempts,
+            t.last_error AS last_error,t.pages_path AS previous_pages_path
             FROM run_documents rd
             JOIN documents d ON d.document_id=rd.document_id
             JOIN artifacts pdf ON pdf.document_id=d.document_id AND pdf.kind='PDF'
@@ -791,7 +792,7 @@ class MetadataRepository:
         with self.connection:
             return self.connection.execute(
                 """UPDATE document_texts SET status='FAILED',completed_at=?,
-                last_error=COALESCE(last_error,'process died while building this document')
+                last_error='process died while building this document'
                 WHERE profile=? AND status='RUNNING' AND attempts>=? AND document_id IN
                 (SELECT document_id FROM run_documents WHERE run_id=?)""",
                 (utc_now(), profile, max_attempts, run_id),
@@ -837,14 +838,58 @@ class MetadataRepository:
                 (error, document_id, profile),
             )
 
-    def reset_text_build_failures(self, run_id: int, profile: str) -> int:
+    def reset_text_build_failures(
+        self, run_id: int, profile: str, document_ids: Iterable[str] | None = None
+    ) -> int:
+        """Give failed documents fresh attempts; last_error is kept so a crash
+        history still routes the retry through PDFium."""
+        wanted = sorted(set(document_ids)) if document_ids else None
+        clause = f" AND document_id IN ({','.join('?' * len(wanted))})" if wanted else ""
         with self.connection:
             return self.connection.execute(
-                """UPDATE document_texts SET status='PENDING',attempts=0,last_error=NULL
+                f"""UPDATE document_texts SET status='PENDING',attempts=0
                 WHERE profile=? AND status='FAILED' AND document_id IN
-                (SELECT document_id FROM run_documents WHERE run_id=?)""",
-                (profile, run_id),
+                (SELECT document_id FROM run_documents WHERE run_id=?){clause}""",
+                (profile, run_id, *(wanted or [])),
             ).rowcount
+
+    def text_build_successes(self, run_id: int, profile: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT t.document_id,t.pages_path,pdf.local_path AS pdf_path FROM document_texts t
+            JOIN run_documents rd ON rd.document_id=t.document_id AND rd.run_id=?
+            LEFT JOIN artifacts pdf ON pdf.document_id=t.document_id AND pdf.kind='PDF'
+            WHERE t.profile=? AND t.status='SUCCESS' ORDER BY rd.ordinal""",
+            (run_id, profile),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_text_artifact(
+        self, document_id: str, profile: str, local_path: str, size: int, checksum: str
+    ) -> None:
+        now = utc_now()
+        with self.connection:
+            self.connection.execute(
+                """UPDATE artifacts SET local_path=?,file_size=?,checksum=?,updated_at=?
+                WHERE document_id=? AND kind='TEXT' AND profile=?""",
+                (local_path, size, checksum, now, document_id, profile),
+            )
+            self.connection.execute(
+                """UPDATE document_texts SET text_path=?,text_checksum=?
+                WHERE document_id=? AND profile=?""",
+                (local_path, checksum, document_id, profile),
+            )
+
+    def requeue_text_build(self, run_id: int, profile: str, document_ids: list[str]) -> int:
+        """Send built documents back to PENDING with fresh attempts."""
+        with self.connection:
+            return sum(
+                self.connection.execute(
+                    """UPDATE document_texts SET status='PENDING',attempts=0,
+                    last_error='requeued by recheck' WHERE document_id=? AND profile=?""",
+                    (document_id, profile),
+                ).rowcount
+                for document_id in document_ids
+            )
 
     def text_build_counts(self, run_id: int, profile: str, max_attempts: int) -> dict[str, int]:
         row = self.connection.execute(

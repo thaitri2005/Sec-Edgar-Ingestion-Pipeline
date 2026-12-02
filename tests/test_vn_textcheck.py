@@ -53,3 +53,10 @@ def test_normalize_pages_keeps_ranges_and_body_lines() -> None:
     assert "2014-\n2019" in normalized[0]
     assert "kỹ-\nthuật" in normalized[0]
     assert "report." in normalized[0]
+
+
+def test_normalize_pages_turns_symbol_font_bullets_into_bullets() -> None:
+    config = SimpleNamespace(normalization=NormalizationConfig())
+    assert _normalize_pages(["\uf0b7 Doanh thu\n\uf076 Lợi nhuận"], config) == [
+        "\u2022 Doanh thu\n\u2022 Lợi nhuận"
+    ]

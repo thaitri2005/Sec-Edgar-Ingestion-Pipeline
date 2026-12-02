@@ -581,11 +581,16 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return pages
 
 
+_PRIVATE_USE = re.compile("[\ue000-\uf8ff]")
+
+
 def _normalize_pages(texts: list[str], config: AppConfig) -> list[str]:
     normalized = []
     for text in texts:
         text = unicodedata.normalize(config.normalization.unicode_form, text)
         text = text.replace("\r\n", "\n").replace("\r", "\n")
+        # Wingdings/Symbol bullets arrive as Private Use Area code points.
+        text = _PRIVATE_USE.sub("\u2022", text)
         text = "".join(
             ch for ch in text if ch in "\n\t" or unicodedata.category(ch) != "Cc"
         )

@@ -75,6 +75,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also retry documents that exhausted their attempts",
     )
     build.add_argument("--no-audit", action="store_true", help="Skip the closing quality audit")
+    build.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    build.add_argument(
+        "--renormalize", action="store_true",
+        help="Rewrite built TXT files from page JSONL with current normalization, then exit",
+    )
+    build.add_argument(
+        "--recheck", action="store_true",
+        help="Re-test pages kept from text layers against current rules; rebuild failures",
+    )
     build.add_argument(
         "--document-id", action="append", dest="document_ids",
         help="Process only this document (repeatable); for pilots and targeted reruns",
@@ -155,12 +164,54 @@ def _doctor(config) -> tuple[bool, list[str]]:
     return tessdata_ok, messages
 
 
+def _supervise_build(args) -> int:
+    """Run the build in a child process and restart it after a native crash.
+
+    MuPDF, PDFium, and Tesseract can corrupt the heap on rare malformed pages
+    (0xC0000374), which kills Python outright. The worker counts attempts
+    before work starts and re-runs crash suspects alone, so restarting is safe
+    and the faulty document ends FAILED after its attempts.
+    """
+    import subprocess
+    import time
+
+    command = [sys.executable, "-m", "vn_report_pipeline", "--config", str(args.config),
+               "build-text", "--worker"]
+    if args.run_id is not None:
+        command += ["--run-id", str(args.run_id)]
+    if args.limit is not None:
+        command += ["--limit", str(args.limit)]
+    if args.no_audit:
+        command.append("--no-audit")
+    first_extra = ["--recheck"] if args.recheck else []
+    for document_id in args.document_ids or []:
+        command += ["--document-id", document_id]
+    first = command + first_extra + (["--retry-failed"] if args.retry_failed else [])
+    crashes = 0
+    while True:
+        try:
+            code = subprocess.call(first if crashes == 0 else command)
+        except KeyboardInterrupt:
+            return 130
+        if code in {0, 1, 2, 130}:
+            return code
+        crashes += 1
+        print(f"build-text worker crashed (exit code {code & 0xFFFFFFFF:#010x}); "
+              f"restart {crashes}", file=sys.stderr, flush=True)
+        if crashes > 100:
+            print("STOPPED: too many crashes; inspect the log", file=sys.stderr)
+            return 1
+        time.sleep(15)
+
+
 def _build_text(config, repository, storage, args) -> int:
     from vn_report_pipeline.textbuild import BuildAborted, TextBuildService
 
     run_id = _run_id(repository, args.run_id)
     vlm = config.vlm_ocr
     service = TextBuildService(config, repository, storage)
+    if args.recheck:
+        print(f"Recheck queued {service.recheck(run_id)} documents for rebuilding", flush=True)
     try:
         good, bad = service.run(run_id, limit=args.limit, retry_failed=args.retry_failed,
                                 document_ids=args.document_ids)
@@ -289,6 +340,18 @@ def main(argv: list[str] | None = None) -> int:
                     return 0 if healthy else 2
                 return 0
             elif args.command == "build-text":
+                if args.renormalize:
+                    from vn_report_pipeline.textbuild import TextBuildService
+
+                    run_id = _run_id(repository, args.run_id)
+                    count = TextBuildService(config, repository, storage).renormalize(run_id)
+                    summary = audit_run(config, repository, storage, run_id,
+                                        text_profile=config.vlm_ocr.profile)
+                    print(f"Renormalized {count} documents; audit PASS {summary.passed}, "
+                          f"WARN {summary.warned}, EXCLUDE {summary.excluded}")
+                    return 0
+                if not args.worker:
+                    return _supervise_build(args)
                 return _build_text(config, repository, storage, args)
             elif args.command == "reprocess":
                 run_id = _run_id(repository, args.run_id)

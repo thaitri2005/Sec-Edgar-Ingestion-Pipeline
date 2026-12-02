@@ -65,6 +65,17 @@ crash, reboot, or failure:
   `VN_DATA/quality/quality-text-v3/run-1.jsonl`, which adds document-level
   syllable validity (`WARN` below 0.93, `EXCLUDE` below 0.80).
 
+Behaviour added during the full run (details in EXPERIMENT_LOG.md):
+
+- The command supervises a worker process and restarts it after a native
+  crash; documents in flight at a crash are re-run one at a time through
+  PDFium, so only a faulty document spends attempts.
+- A native page with under 800 characters and at least 50% image coverage is
+  also OCR'd; OCR replaces it only when it reads ≥1.3× the text.
+- `--recheck` re-tests built documents against the current rules and rebuilds
+  those that fail, reusing previous OCR pages (only newly routed pages use the
+  GPU). `--renormalize` rewrites TXT from page JSONL without OCR.
+
 Pilot or targeted rerun:
 
 ```powershell

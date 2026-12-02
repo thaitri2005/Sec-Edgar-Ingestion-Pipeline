@@ -54,11 +54,11 @@ vlm_ocr:
   docker_image: vllm/vllm-openai:v0.32.0-cu129
   container_name: vn-ocr-vllm
   gpu_memory_utilization: 0.80
-  max_num_seqs: 128
+  max_num_seqs: 192
   dpi: 200
-  documents_in_flight: 3
-  pages_per_chunk: 8
-  region_concurrency: 96
+  documents_in_flight: 6
+  pages_per_chunk: 12
+  region_concurrency: 160
   max_attempts: 3
   native_min_characters: 100
   native_min_validity: 0.90

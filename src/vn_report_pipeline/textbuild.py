@@ -26,7 +26,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ from vn_report_pipeline.metadata import MetadataRepository
 from vn_report_pipeline.models import ArtifactKind
 from vn_report_pipeline.processing import _normalize_pages, _quality
 from vn_report_pipeline.storage import LocalStorage
+from vn_report_pipeline.textcheck import vietnamese_issues
 from vn_report_pipeline.vietnamese import detect_legacy_encoding, syllable_validity, transcode_legacy
 from vn_report_pipeline.vlm_ocr import OcrServerError, PageOcr, VlmClient
 
@@ -151,12 +152,25 @@ class PdfPages:
     """Page text and rendering via PyMuPDF, falling back to PDFium for files
     MuPDF cannot open or whose page tree it cannot read."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, prefer_pdfium: bool = False) -> None:
         self.path = path
         self.engine = ""
         self._mupdf = None
         self._pdfium = None
         with PDF_LOCK:
+            if prefer_pdfium:
+                # MuPDF crashed natively on this document before (heap
+                # corruption kills the process); PDFium is independent code.
+                import pypdfium2
+
+                try:
+                    document = pypdfium2.PdfDocument(str(path))
+                    if len(document) > 0:
+                        self._pdfium, self.engine = document, "pdfium"
+                        return
+                    document.close()
+                except Exception:
+                    pass
             try:
                 import pymupdf
 
@@ -220,6 +234,24 @@ class PdfPages:
                 self._mupdf.close()
             if self._pdfium is not None:
                 self._pdfium.close()
+
+    def image_coverage(self, index: int) -> float:
+        """Share of the page area covered by raster images (MuPDF only)."""
+        with PDF_LOCK:
+            if self._mupdf is None:
+                return 0.0
+            try:
+                import pymupdf
+
+                page = self._mupdf[index]
+                area = page.rect.width * page.rect.height
+                covered = sum(
+                    (pymupdf.Rect(info["bbox"]) & page.rect).get_area()
+                    for info in page.get_image_info()
+                )
+                return min(1.0, covered / area) if area else 0.0
+            except Exception:
+                return 0.0
 
     def text(self, index: int) -> str:
         with PDF_LOCK:
@@ -320,6 +352,7 @@ class PageRecord:
     layout_regions: int = 0
     fallback_regions: int = 0
     error: str | None = None
+    verified: bool = False
 
 
 def _validity(text: str) -> float:
@@ -354,8 +387,33 @@ def native_candidate(text: str, config: VlmOcrConfig) -> tuple[str, str, float, 
         and validity >= config.native_min_validity
         and quality["printable_ratio"] >= 0.85
         and quality["replacement_ratio"] <= 0.02
+        # Toneless syllables ("Cong ty co phan") are well-formed, so validity
+        # alone accepts an old OCR layer with its diacritics stripped.
+        and not vietnamese_issues(text)
     )
     return text, method, validity, accepted
+
+
+VERIFY_MAX_CHARACTERS = 800
+VERIFY_MIN_IMAGE_COVERAGE = 0.5
+
+
+def needs_verification(text: str, image_coverage: float) -> bool:
+    return (len("".join(text.split())) < VERIFY_MAX_CHARACTERS
+            and image_coverage >= VERIFY_MIN_IMAGE_COVERAGE)
+
+
+def choose_verified(native: tuple[str, str, float], ocr: PageOcr,
+                    min_validity: float = 0.9) -> tuple[str, str, list[str], float]:
+    """For a valid native layer over a large image, take OCR only when it reads
+    clearly more text (the picture holds content); otherwise keep exact text."""
+    native_text, native_method, native_validity = native
+    native_chars = len("".join(native_text.split()))
+    ocr_chars = len("".join(ocr.body.split()))
+    ocr_validity = _validity(ocr.body) if ocr.body.strip() else 0.0
+    if ocr_chars >= 1.3 * native_chars + 100 and ocr_validity >= min_validity:
+        return ocr.body, "ocr-vlm", ocr.furniture, ocr_validity
+    return native_text, native_method, [], native_validity
 
 
 def choose(native: tuple[str, str, float], ocr: PageOcr,
@@ -449,11 +507,21 @@ class TextBuildService:
             logger.warning("%s documents were in progress when the process died on their final "
                            "attempt; marked FAILED", died)
         if retry_failed:
-            reset = self.repository.reset_text_build_failures(run_id, profile)
+            reset = self.repository.reset_text_build_failures(run_id, profile, document_ids)
             logger.info("Reset %s failed %s documents", reset, profile)
         items = self.repository.text_build_items(
             run_id, profile, self.vlm.max_attempts, limit, document_ids
         )
+        # Documents left RUNNING were in flight when the process died. One of
+        # them may crash native code; run them first and one at a time so only
+        # the culprit spends its attempts.
+        suspects = {item["document_id"] for item in items if item["text_status"] == "RUNNING"}
+        if suspects:
+            logger.warning("Re-running %s documents that were in progress when the previous "
+                           "process died, one at a time: %s", len(suspects),
+                           ", ".join(sorted(suspects)))
+            items = ([item for item in items if item["document_id"] in suspects]
+                     + [item for item in items if item["document_id"] not in suspects])
         total_pages = sum(int(item["page_count"] or 0) for item in items)
         logger.info("Text build %s: %s documents (~%s pages) to process for run %s",
                     profile, f"{len(items):,}", f"{total_pages:,}", run_id)
@@ -483,11 +551,19 @@ class TextBuildService:
         def submit_next() -> bool:
             if not queue:
                 return False
+            if any(running["document_id"] in suspects for running in pending.values()):
+                return False
+            if queue[0]["document_id"] in suspects and pending:
+                return False
             item = queue.popleft()
             attempt = self.repository.start_text_build(item["document_id"], profile, config_json)
             item = {**item, "attempt": attempt}
             pending[executor.submit(self._process_document, item)] = item
             return True
+
+        def fill() -> None:
+            while len(pending) < self.vlm.documents_in_flight and submit_next():
+                pass
 
         def record_failure(item: dict[str, Any], error: BaseException) -> None:
             message = f"{type(error).__name__}: {error}".rstrip(": ")
@@ -498,9 +574,7 @@ class TextBuildService:
                          message)
 
         try:
-            for _ in range(self.vlm.documents_in_flight):
-                if not submit_next():
-                    break
+            fill()
             while pending:
                 # A timeout keeps Ctrl+C responsive on Windows.
                 finished, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
@@ -524,19 +598,19 @@ class TextBuildService:
                         else:
                             failed += 1
                             record_failure(item, error)
-                        submit_next()
+                        fill()
                         continue
                     except Exception as error:
                         failed += 1
                         record_failure(item, error)
-                        submit_next()
+                        fill()
                         continue
                     try:
                         self._commit(outcome, profile)
                     except Exception as error:
                         failed += 1
                         record_failure(item, error)
-                        submit_next()
+                        fill()
                         continue
                     successful += 1
                     done_pages += outcome.pages
@@ -555,7 +629,7 @@ class TextBuildService:
                             document_id, outcome.pages, outcome.ocr_pages, outcome.validity,
                         )
                         last_log = now
-                    submit_next()
+                    fill()
         except BaseException as error:
             # Release rows first so a second Ctrl+C cannot leave them RUNNING
             # with an attempt spent, then stop workers between page chunks.
@@ -570,16 +644,74 @@ class TextBuildService:
         executor.shutdown(wait=True)
         return successful, failed
 
+    def recheck(self, run_id: int) -> int:
+        """Re-test pages kept from a document's own text layer against the
+        current acceptance rules; return documents with a failing page to
+        PENDING so the next build replaces those pages."""
+        profile = self.vlm.profile
+        stale = []
+        built = self.repository.text_build_successes(run_id, profile)
+        last_log = time.monotonic()
+        for position, row in enumerate(built, 1):
+            if time.monotonic() - last_log >= 30:
+                logger.info("Recheck progress: %s/%s documents, %s queued so far",
+                            f"{position:,}", f"{len(built):,}", f"{len(stale):,}")
+                last_log = time.monotonic()
+            path = self.storage.resolve(row["pages_path"])
+            short: list[int] = []
+            failing = False
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    page = json.loads(line)
+                    if page["method"] != "native" and not page["method"].startswith("transcoded"):
+                        continue
+                    if page.get("verified"):
+                        continue
+                    if not native_candidate(page["text"], self.vlm)[3]:
+                        failing = True
+                        break
+                    if page["characters"] < VERIFY_MAX_CHARACTERS:
+                        short.append(page["page_number"] - 1)
+            if not failing and short and row.get("pdf_path"):
+                try:
+                    pdf = PdfPages(self.storage.resolve(row["pdf_path"]))
+                except Exception:
+                    pdf = None
+                if pdf is not None:
+                    try:
+                        failing = any(
+                            pdf.image_coverage(index) >= VERIFY_MIN_IMAGE_COVERAGE
+                            for index in short if index < len(pdf)
+                        )
+                    finally:
+                        pdf.close()
+            if failing:
+                stale.append(row["document_id"])
+        if stale:
+            self.repository.requeue_text_build(run_id, profile, stale)
+        logger.info("Recheck: %s built documents have pages that no longer pass; queued",
+                    len(stale))
+        return len(stale)
+
     # ------------------------------------------------------------------ one document
 
     def _process_document(self, item: dict[str, Any]) -> DocumentOutcome:
         document_id = item["document_id"]
-        pdf = PdfPages(self.storage.resolve(item["pdf_path"]))
+        # A document that was in flight when the process died, or whose last
+        # error was that death, is read through PDFium instead of MuPDF.
+        suspect = (
+            item.get("text_status") == "RUNNING"
+            or str(item.get("last_error") or "").startswith("process died")
+            or self._previous_engine(item) == "pdfium"
+        )
+        pdf = PdfPages(self.storage.resolve(item["pdf_path"]), prefer_pdfium=suspect)
         try:
             count = len(pdf)
             records: list[PageRecord | None] = [None] * count
             natives: dict[int, tuple[str, str, float]] = {}
+            verify: set[int] = set()
             needs_ocr: list[int] = []
+            previous = self._previous_ocr_pages(item, count)
             for index in range(count):
                 try:
                     raw = pdf.text(index)
@@ -587,13 +719,25 @@ class TextBuildService:
                     raw = ""
                     logger.info("%s page %s text layer unreadable: %s", document_id, index + 1, error)
                 text, method, validity, accepted = native_candidate(raw, self.vlm)
-                if accepted:
+                if accepted and needs_verification(text, pdf.image_coverage(index)):
+                    # A short text layer over a large picture: often a signature
+                    # stamp on a scanned letter or a heading over a table image.
+                    natives[index] = (text, method, validity)
+                    verify.add(index)
+                    needs_ocr.append(index)
+                elif accepted:
                     records[index] = PageRecord(
                         index + 1, method, text, [], validity, len("".join(text.split())),
                     )
                 else:
                     natives[index] = (text, method, validity)
                     needs_ocr.append(index)
+            # A rebuilt document keeps the OCR results of pages that went through
+            # OCR last time and would again; only newly routed pages hit the GPU.
+            reused = [index for index in needs_ocr if index in previous]
+            for index in reused:
+                records[index] = previous[index]
+            needs_ocr = [index for index in needs_ocr if index not in previous]
             for start in range(0, len(needs_ocr), self.vlm.pages_per_chunk):
                 if self._stop.is_set():
                     raise InterruptedError("build stopped")
@@ -612,15 +756,21 @@ class TextBuildService:
                 results = self.recognizer.recognize_pages(images) if images else []
                 for index, ocr in zip(rendered, results):
                     native = natives[index]
-                    text, method, furniture, validity = choose(
-                        native, ocr, self.vlm.native_min_validity
-                    )
+                    if index in verify:
+                        text, method, furniture, validity = choose_verified(
+                            native, ocr, self.vlm.native_min_validity
+                        )
+                    else:
+                        text, method, furniture, validity = choose(
+                            native, ocr, self.vlm.native_min_validity
+                        )
                     fallback = sum(1 for region in ocr.regions if region.method == "tesseract")
                     records[index] = PageRecord(
                         index + 1, method, text, furniture, validity,
                         len("".join(text.split())), native_validity=native[2],
                         native_method=native[1], rotation=ocr.rotation,
                         layout_regions=ocr.layout_regions, fallback_regions=fallback,
+                        verified=index in verify,
                     )
             pages = [record for record in records if record is not None]
             if len(pages) != count:
@@ -631,6 +781,72 @@ class TextBuildService:
             return self._write(item, pages, pdf.engine)
         finally:
             pdf.close()
+
+    def _previous_engine(self, item: dict[str, Any]) -> str | None:
+        """PDF engine of this document's previous build; PDFium there means
+        MuPDF had to be avoided, so a rebuild keeps avoiding it."""
+        relative = item.get("previous_pages_path")
+        if not relative:
+            return None
+        try:
+            with self.storage.resolve(relative).open(encoding="utf-8") as handle:
+                return json.loads(handle.readline()).get("pdf_engine")
+        except (OSError, ValueError):
+            return None
+
+    def renormalize(self, run_id: int) -> int:
+        """Rewrite every built document's TXT from its page JSONL with the
+        current normalization; no PDF or OCR work."""
+        profile = self.vlm.profile
+        built = self.repository.text_build_successes(run_id, profile)
+        for position, row in enumerate(built, 1):
+            path = self.storage.resolve(row["pages_path"])
+            with path.open(encoding="utf-8") as handle:
+                pages = [json.loads(line) for line in handle]
+            normalized = _normalize_pages([page["text"] for page in pages], self.config)
+            first = pages[0]
+            relative = self.storage.text_path(profile, first["ticker"], first["report_year"],
+                                              row["document_id"])
+            stored = self.storage.write_atomic(
+                relative,
+                [f"<<<PAGE {number}>>>\n{text.strip()}\n\n".encode("utf-8")
+                 for number, text in enumerate(normalized, 1)],
+            )
+            self.repository.update_text_artifact(
+                row["document_id"], profile, relative.as_posix(),
+                stored.file_size, str(stored.checksum),
+            )
+            if position % 1000 == 0:
+                logger.info("Renormalize progress: %s/%s", f"{position:,}", f"{len(built):,}")
+        return len(built)
+
+    def _previous_ocr_pages(self, item: dict[str, Any], count: int) -> dict[int, PageRecord]:
+        """OCR-derived page records from this profile's previous build of the
+        document, keyed by page index; empty when unusable."""
+        relative = item.get("previous_pages_path")
+        if not relative:
+            return {}
+        path = self.storage.resolve(relative)
+        if not path.exists():
+            return {}
+        names = {field.name for field in fields(PageRecord)}
+        records: dict[int, PageRecord] = {}
+        try:
+            with path.open(encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle]
+        except (OSError, ValueError):
+            return {}
+        if len(rows) != count:
+            return {}  # a different page count (e.g. another PDF engine): start over
+        for row in rows:
+            method = str(row.get("method", ""))
+            if method == "native" or method.startswith("transcoded"):
+                if not row.get("verified"):
+                    continue  # kept text layer, re-evaluated under current rules
+            records[int(row["page_number"]) - 1] = PageRecord(
+                **{key: value for key, value in row.items() if key in names}
+            )
+        return records
 
     def _write(self, item: dict[str, Any], pages: list[PageRecord], engine: str) -> DocumentOutcome:
         profile = self.vlm.profile
