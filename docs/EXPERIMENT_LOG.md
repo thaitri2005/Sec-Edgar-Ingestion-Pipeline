@@ -230,8 +230,9 @@ characters (one U+FFFD in the 10-K sample). All 27,760 text-v3 artifacts match.
   a hidden void element (`<img style="display:none">`) swallowed following
   text; discovery ordinals advanced for already-present filings, so a replay
   could silently drop new ones → ordinals assigned to new filings only.
-  Affected clean-v2 filings (10-Ks with EX-13, filings with mojibake) are
-  re-extracted.
+  Affected clean-v2 filings were re-extracted: 2,683 10-Ks with EX-13 and 11
+  filings with mojibake (2,694 total, 0 failures). Clean-v2 now holds
+  1,092,229 filings (runs 2, 4, 6, 7); the 10 failures are blank/stub filings.
 - Vietnam: native pages were hard-wrapped (median 31 characters per line) with
   inline page numbers, unlike OCR pages → paragraph joins and edge page-number
   removal (median 60), applied with `--renormalize`; audit then PASS 13,180,
