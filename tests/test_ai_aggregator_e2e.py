@@ -181,11 +181,19 @@ def test_full_cli_e2e_and_incomplete_guard(tmp_path: Path, monkeypatch: pytest.M
     assert ai_main(["--config", str(cfg_path), "aggregate", "--sample", "banks"]) == 0
     assert ai_main(["--config", str(cfg_path), "stats", "--json"]) == 0
 
-    # Verify bank_ai_panel exact math
+    # Verify bank_ai_panel exact math and unique headers
     bank_panel = out_root / "panel" / "bank_ai_panel_2023_2025.csv"
     assert bank_panel.exists()
     with bank_panel.open(encoding="utf-8") as fh:
-        by_bank = {r["BANK_ID"]: r for r in csv.DictReader(fh)}
+        reader = csv.DictReader(fh)
+        header = list(reader.fieldnames or [])
+        assert len(header) == len(set(header)), "Duplicate CSV columns detected"
+        assert "ai_sent_other" in header
+        assert "ai_sent_sec_other" in header
+        assert "ai_sent_sec_item1_business" in header
+        assert "ai_sent_sec_item1a_risk" in header
+        assert "ai_sent_sec_item7_mda" in header
+        by_bank = {r["BANK_ID"]: r for r in reader}
     assert set(by_bank) == {"111", "222", "333"}
 
     # Bank 111: 4 AI sents / 9 total units (6 body + 3 intact ITEM headings); specs=[2,0,0,1] -> mean=0.75, high=1
@@ -196,6 +204,11 @@ def test_full_cli_e2e_and_incomplete_guard(tmp_path: Path, monkeypatch: pytest.M
     assert b1["ticker"] == "ALPH;ALPH_OLD"
     assert int(b1["ai_any"]) == 1
     assert int(b1["ai_sent_count"]) == 4
+    assert int(b1["ai_sent_sec_item1_business"]) == 2
+    assert int(b1["ai_sent_sec_item1a_risk"]) == 2
+    assert int(b1["ai_sent_sec_item7_mda"]) == 0
+    assert int(b1["ai_sent_sec_other"]) == 0
+    assert int(b1["ai_sent_other"]) == 0
     assert int(b1["ai_sent_business_mda"]) == 2
     assert int(b1["ai_sent_risk"]) == 2
     assert int(b1["ai_spec_high_count"]) == 1

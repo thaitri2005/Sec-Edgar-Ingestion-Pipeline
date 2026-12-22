@@ -67,7 +67,7 @@ llm:
   max_num_seqs: 64
   # Environment variable holding a Bearer API key (unused/optional for local vLLM).
   api_key_env: AI_MEASURE_API_KEY
-  prompt_version: v1
+  prompt_version: v2
   temperature: 0.0
   seed: 42
   max_tokens: 128

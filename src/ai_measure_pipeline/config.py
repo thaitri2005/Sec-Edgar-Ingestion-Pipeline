@@ -60,7 +60,7 @@ class LlmConfig:
     max_model_len: int = 2048
     max_num_seqs: int = 64
     api_key_env: str = "AI_MEASURE_API_KEY"
-    prompt_version: str = "v1"
+    prompt_version: str = "v2"
     temperature: float = 0.0
     seed: int | None = 42
     max_tokens: int = 128
@@ -219,7 +219,7 @@ def load_config(path: str | Path) -> AiMeasureConfig:
             max_model_len=int(llm_raw.get("max_model_len", 2048)),
             max_num_seqs=int(llm_raw.get("max_num_seqs", 64)),
             api_key_env=str(llm_raw.get("api_key_env", "AI_MEASURE_API_KEY")).strip(),
-            prompt_version=str(llm_raw.get("prompt_version", "v1")).strip(),
+            prompt_version=str(llm_raw.get("prompt_version", "v2")).strip(),
             temperature=float(llm_raw.get("temperature", 0.0)),
             seed=(int(seed_raw) if seed_raw is not None else None),
             max_tokens=int(llm_raw.get("max_tokens", 128)),

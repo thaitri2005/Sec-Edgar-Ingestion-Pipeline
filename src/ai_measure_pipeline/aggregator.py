@@ -77,7 +77,7 @@ def _panel_fieldnames() -> list[str]:
     for sub in sub_lowers:
         fields.extend([f"ai_any_{sub}", f"ai_sent_{sub}"])
     for sec in SECTIONS:
-        fields.append(f"ai_sent_{sec}")
+        fields.append(f"ai_sent_sec_{sec}")
     fields.extend(["ai_sent_business_mda", "ai_sent_risk"])
     for col in ("actual_use", "plan", "risk_gov", "generic"):
         fields.append(f"ai_sent_{col}")
@@ -96,6 +96,10 @@ def _panel_fieldnames() -> list[str]:
     )
     for sub in sub_lowers:
         fields.append(f"raw_ai_sent_{sub}")
+    if len(fields) != len(set(fields)):
+        seen: set[str] = set()
+        dups = [f for f in fields if f in seen or seen.add(f)]
+        raise AssertionError(f"Duplicate panel fieldnames detected: {dups}")
     return fields
 
 
@@ -314,6 +318,9 @@ class AggregateService:
             total_validated_ai = 0
             total_raw_ai = 0
             filings_with_ai = 0
+            content_x_specificity: dict[str, dict[str, int]] = {
+                col: {"0": 0, "1": 0, "2": 0} for col in CONTENT_COLUMN_MAP.values()
+            }
 
             for f in filings:
                 acc = str(f["accession_number"])
@@ -356,6 +363,7 @@ class AggregateService:
                     spec = int(cls_row["specificity"])
                     col = CONTENT_COLUMN_MAP[ct]
                     content_counts[col] += 1
+                    content_x_specificity[col][str(spec)] += 1
                     if ct == "plan_investment" and spec == 0:
                         plan_spec0 += 1
                     spec_sum += spec
@@ -402,7 +410,7 @@ class AggregateService:
                     row[f"ai_any_{key}"] = 1 if c > 0 else 0
                     row[f"ai_sent_{key}"] = c
                 for sec in SECTIONS:
-                    row[f"ai_sent_{sec}"] = sec_counts[sec]
+                    row[f"ai_sent_sec_{sec}"] = sec_counts[sec]
                 row["ai_sent_business_mda"] = (
                     sec_counts["item1_business"] + sec_counts["item7_mda"]
                 )
@@ -501,6 +509,7 @@ class AggregateService:
                     "filings_with_validated_ai": filings_with_ai,
                     "total_raw_ai_sentences": total_raw_ai,
                     "total_validated_ai_sentences": total_validated_ai,
+                    "content_x_specificity": content_x_specificity,
                     "missing_classifications": missing_cls,
                     "failed_classifications": failed_cls,
                 },

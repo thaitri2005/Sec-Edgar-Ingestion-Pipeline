@@ -42,14 +42,18 @@ def test_zero_leakage_prompt_excludes_entity_and_time() -> None:
         matched_subcategories=("GenAI", "GeneralAI"),
         matched_tiers=("tier1", "tier2"),
     )
-    messages = build_messages(sent, prompt_version="v1")
-    user_msg = messages[1]["content"]
-    assert "0000019617" not in user_msg
-    assert "2025" not in user_msg
-    assert "0000019617-26-000001" not in user_msg
-    assert "item7_mda" in user_msg
-    assert "generative ai" in user_msg
-    assert "Previous sentence:" in user_msg
+    for pver in ("v1", "v2"):
+        messages = build_messages(sent, prompt_version=pver)
+        user_msg = messages[1]["content"]
+        assert "0000019617" not in user_msg
+        assert "2025" not in user_msg
+        assert "0000019617-26-000001" not in user_msg
+        assert "item7_mda" in user_msg
+        assert "generative ai" in user_msg
+        assert "Previous sentence:" in user_msg
+    v2_sys = build_messages(sent, prompt_version="v2")[0]["content"]
+    assert "CRITICAL ANCHORING RULE" in v2_sys
+    assert "Artificial Intelligence Risk Committee" in v2_sys
 
 
 def test_parse_classification_validation_and_consistency() -> None:
