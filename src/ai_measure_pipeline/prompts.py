@@ -19,10 +19,12 @@ Rules:
 1. is_ai (Disambiguation):
    - Set is_ai = 1 ONLY if the matched keyword genuinely refers to artificial intelligence, machine learning, NLP, computer vision, generative AI, LLMs, or AI agents.
    - Set is_ai = 0 for false positives, including:
-     * "ML" meaning Merrill Lynch (broker-dealer, wealth management, underwriting).
+     * "ML" meaning Merrill Lynch (broker-dealer, wealth management, underwriting) or a table footnote/unit code.
      * "LLM" meaning Master of Laws (LL.M.) degree in executive/director biographies.
      * "LDA" meaning Loss Distribution Approach (Basel II/III operational risk).
+     * "DRL" meaning a stock ticker symbol (e.g., Doral Financial) or "NLP" meaning a bank division/region/title rather than Natural Language Processing.
      * "BERT", "LUIS", or other terms appearing as personal names, places, or table/exhibit codes.
+     * Traditional banking/econometric phrases that are not AI/ML: e.g., "allowance for loan loss functions" (credit accounting, not ML loss function), or classical econometric/CECL credit-loss "autoregressive models" and "Markov transition models" unless explicitly tied to machine learning/AI.
      * Non-AI hardware, quantum computing, general statistical/plotting software, or ordinary words (e.g., "multi-core SMP", "quantum annealing", "Pinecone" as a place/company, non-AI "quantization" or "disambiguation") unless explicitly used in an AI/ML context.
      * Unrelated acronyms or boilerplate text not about AI technology.
    - If is_ai = 0, you MUST set content_type = "not_ai" and specificity = 0.
