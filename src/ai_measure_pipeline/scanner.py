@@ -5,7 +5,7 @@ import logging
 import random
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,28 @@ from ai_measure_pipeline.models import (
     SelectedFiling,
 )
 from ai_measure_pipeline.text_splitter import split_and_tag_document
+
+
+_WORKER_MATCHER: KeywordMatcher | None = None
+_WORKER_SEC_ROOT: Path | None = None
+_WORKER_SAMPLE_TAG: str = ""
+
+
+def _init_scan_worker(keywords_csv: str, sec_data_root: str, sample_tag: str) -> None:
+    global _WORKER_MATCHER, _WORKER_SEC_ROOT, _WORKER_SAMPLE_TAG
+    _WORKER_MATCHER = KeywordMatcher.from_csv(Path(keywords_csv))
+    _WORKER_SEC_ROOT = Path(sec_data_root)
+    _WORKER_SAMPLE_TAG = sample_tag
+
+
+def _scan_one_worker(
+    filing: SelectedFiling,
+) -> tuple[SelectedFiling, tuple[ScannedFilingRecord, list[MatchedSentence]] | None, str | None]:
+    assert _WORKER_MATCHER is not None and _WORKER_SEC_ROOT is not None
+    try:
+        return filing, _scan_one_filing(filing, _WORKER_SEC_ROOT, _WORKER_MATCHER, _WORKER_SAMPLE_TAG), None
+    except FileNotFoundError as exc:
+        return filing, None, str(exc)
 
 
 def _resolve_clean_text_path(sec_data_root: Path, relpath: str) -> Path:
@@ -57,35 +79,35 @@ def _scan_one_filing(
     raw_section_counts: dict[str, int] = {sec: 0 for sec in SECTIONS}
     matched: list[MatchedSentence] = []
 
+    candidates = matcher.candidate_patterns_for_document(text)
     n_sentences = len(tagged)
-    for pos, (sentence_idx, section, sent_text) in enumerate(tagged):
-        if not matcher.might_match(sent_text):
-            continue
-        keywords, subcats, tiers = matcher.match_sentence(sent_text)
-        if not keywords:
-            continue
-        prev_sent = tagged[pos - 1][2] if pos > 0 else ""
-        next_sent = tagged[pos + 1][2] if pos + 1 < n_sentences else ""
-        uid = f"{filing.accession_number}:{sentence_idx}"
-        matched.append(
-            MatchedSentence(
-                sentence_uid=uid,
-                accession_number=filing.accession_number,
-                cik=filing.cik,
-                fiscal_year=filing.fiscal_year,
-                sentence_idx=sentence_idx,
-                section=section,
-                prev_sentence=prev_sent,
-                sentence=sent_text,
-                next_sentence=next_sent,
-                matched_keywords=keywords,
-                matched_subcategories=subcats,
-                matched_tiers=tiers,
+    if candidates:
+        for pos, (sentence_idx, section, sent_text) in enumerate(tagged):
+            keywords, subcats, tiers = matcher.match_sentence_with_candidates(sent_text, candidates)
+            if not keywords:
+                continue
+            prev_sent = tagged[pos - 1][2] if pos > 0 else ""
+            next_sent = tagged[pos + 1][2] if pos + 1 < n_sentences else ""
+            uid = f"{filing.accession_number}:{sentence_idx}"
+            matched.append(
+                MatchedSentence(
+                    sentence_uid=uid,
+                    accession_number=filing.accession_number,
+                    cik=filing.cik,
+                    fiscal_year=filing.fiscal_year,
+                    sentence_idx=sentence_idx,
+                    section=section,
+                    prev_sentence=prev_sent,
+                    sentence=sent_text,
+                    next_sentence=next_sent,
+                    matched_keywords=keywords,
+                    matched_subcategories=subcats,
+                    matched_tiers=tiers,
+                )
             )
-        )
-        for sub in subcats:
-            raw_subcat_counts[sub] = raw_subcat_counts.get(sub, 0) + 1
-        raw_section_counts[section] = raw_section_counts.get(section, 0) + 1
+            for sub in subcats:
+                raw_subcat_counts[sub] = raw_subcat_counts.get(sub, 0) + 1
+            raw_section_counts[section] = raw_section_counts.get(section, 0) + 1
 
     record = ScannedFilingRecord(
         accession_number=filing.accession_number,
@@ -179,70 +201,102 @@ class ScanService:
             commit_every = max(50, min(200, self.config.logging.progress_every))
 
             if total_pending > 0:
+                use_processes = n_workers > 1 and total_pending >= 16
                 log_event(
                     self.logger,
                     logging.INFO,
                     "scan_started",
-                    f"Scanning {total_pending:,} pending unique filings ({skipped:,} already scanned) with {n_workers} workers",
+                    (
+                        f"Scanning {total_pending:,} pending unique filings ({skipped:,} already scanned) "
+                        f"with {n_workers} {'processes' if use_processes else 'threads'}"
+                    ),
                     pending=total_pending,
                     skipped=skipped,
                     workers=n_workers,
+                    mode="process" if use_processes else "thread",
                 )
-                try:
-                    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="scan") as pool:
-                        futures = [
+
+                def _record_result(
+                    filing: SelectedFiling,
+                    result: tuple[ScannedFilingRecord, list[MatchedSentence]] | None,
+                    missing_err: str | None,
+                ) -> None:
+                    nonlocal completed, total_hits, missing_files
+                    if missing_err is not None or result is None:
+                        missing_files += 1
+                        log_event(
+                            self.logger,
+                            logging.WARNING,
+                            "scan_missing_file",
+                            f"Clean text file missing for {filing.accession_number}: {missing_err}",
+                            accession_number=filing.accession_number,
+                            relpath=filing.clean_text_relpath,
+                        )
+                        return
+                    batch_buffer.append(result)
+                    total_hits += len(result[1])
+                    completed += 1
+
+                    if len(batch_buffer) >= commit_every:
+                        store.upsert_scan_batch(batch_buffer)
+                        batch_buffer.clear()
+
+                    if completed % self.config.logging.progress_every == 0 or completed == total_pending:
+                        elapsed = max(0.001, time.monotonic() - started)
+                        rate = completed / elapsed
+                        eta = (total_pending - completed) / rate if rate > 0 else 0.0
+                        pct = 100.0 * completed / total_pending
+                        log_event(
+                            self.logger,
+                            logging.INFO,
+                            "scan_progress",
                             (
-                                filing,
-                                pool.submit(
-                                    _scan_one_filing,
+                                f"Scan {completed:,}/{total_pending:,} ({pct:.1f}%) | "
+                                f"{rate:.1f} filings/s | ETA {eta:.0f}s | hits={total_hits:,}"
+                            ),
+                            completed=completed,
+                            total=total_pending,
+                            rate=round(rate, 2),
+                            hits=total_hits,
+                        )
+
+                try:
+                    if use_processes:
+                        with ProcessPoolExecutor(
+                            max_workers=n_workers,
+                            initializer=_init_scan_worker,
+                            initargs=(
+                                str(self.config.paths.keywords_csv),
+                                str(self.config.paths.sec_data_root),
+                                sample_tag,
+                            ),
+                        ) as pool:
+                            for filing, result, missing_err in pool.map(
+                                _scan_one_worker, pending, chunksize=4
+                            ):
+                                _record_result(filing, result, missing_err)
+                    else:
+                        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="scan") as pool:
+                            futures = [
+                                (
                                     filing,
-                                    self.config.paths.sec_data_root,
-                                    matcher,
-                                    sample_tag,
-                                ),
-                            )
-                            for filing in pending
-                        ]
-                        for filing, future in futures:
-                            try:
-                                result = future.result()
-                            except FileNotFoundError as exc:
-                                missing_files += 1
-                                log_event(
-                                    self.logger,
-                                    logging.WARNING,
-                                    "scan_missing_file",
-                                    f"Clean text file missing for {filing.accession_number}: {exc}",
-                                    accession_number=filing.accession_number,
-                                    relpath=filing.clean_text_relpath,
-                                )
-                                continue
-                            batch_buffer.append(result)
-                            total_hits += len(result[1])
-                            completed += 1
-
-                            if len(batch_buffer) >= commit_every:
-                                store.upsert_scan_batch(batch_buffer)
-                                batch_buffer.clear()
-
-                            if completed % self.config.logging.progress_every == 0 or completed == total_pending:
-                                elapsed = max(0.001, time.monotonic() - started)
-                                rate = completed / elapsed
-                                eta = (total_pending - completed) / rate if rate > 0 else 0.0
-                                pct = 100.0 * completed / total_pending
-                                log_event(
-                                    self.logger,
-                                    logging.INFO,
-                                    "scan_progress",
-                                    (
-                                        f"Scan {completed:,}/{total_pending:,} ({pct:.1f}%) | "
-                                        f"{rate:.1f} filings/s | ETA {eta:.0f}s | hits={total_hits:,}"
+                                    pool.submit(
+                                        _scan_one_filing,
+                                        filing,
+                                        self.config.paths.sec_data_root,
+                                        matcher,
+                                        sample_tag,
                                     ),
-                                    completed=completed,
-                                    total=total_pending,
-                                    rate=round(rate, 2),
-                                    hits=total_hits,
                                 )
+                                for filing in pending
+                            ]
+                            for filing, future in futures:
+                                try:
+                                    res = future.result()
+                                except FileNotFoundError as exc:
+                                    _record_result(filing, None, str(exc))
+                                    continue
+                                _record_result(filing, res, None)
                 except BaseException:
                     if batch_buffer:
                         store.upsert_scan_batch(batch_buffer)
