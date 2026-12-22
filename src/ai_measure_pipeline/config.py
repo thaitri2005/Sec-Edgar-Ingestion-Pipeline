@@ -57,7 +57,7 @@ class LlmConfig:
     container_name: str = "ai-measure-vllm"
     hf_cache_volume: str = "ai-measure-hf"
     gpu_memory_utilization: float = 0.88
-    max_model_len: int = 2048
+    max_model_len: int = 3072
     max_num_seqs: int = 64
     api_key_env: str = "AI_MEASURE_API_KEY"
     prompt_version: str = "v2"
@@ -216,7 +216,7 @@ def load_config(path: str | Path) -> AiMeasureConfig:
             container_name=str(llm_raw.get("container_name", "ai-measure-vllm")).strip(),
             hf_cache_volume=str(llm_raw.get("hf_cache_volume", "ai-measure-hf")).strip(),
             gpu_memory_utilization=float(llm_raw.get("gpu_memory_utilization", 0.88)),
-            max_model_len=int(llm_raw.get("max_model_len", 2048)),
+            max_model_len=int(llm_raw.get("max_model_len", 3072)),
             max_num_seqs=int(llm_raw.get("max_num_seqs", 64)),
             api_key_env=str(llm_raw.get("api_key_env", "AI_MEASURE_API_KEY")).strip(),
             prompt_version=str(llm_raw.get("prompt_version", "v2")).strip(),

@@ -63,7 +63,7 @@ llm:
   container_name: ai-measure-vllm
   hf_cache_volume: ai-measure-hf
   gpu_memory_utilization: 0.88
-  max_model_len: 2048
+  max_model_len: 3072
   max_num_seqs: 64
   # Environment variable holding a Bearer API key (unused/optional for local vLLM).
   api_key_env: AI_MEASURE_API_KEY
