@@ -19,6 +19,7 @@ logs/
 *.part
 
 configs/config.yaml
+configs/ai_measure.yaml
 configs/ciks.csv
 benchmarks/vn_ocr/eval_set/
 benchmarks/vn_ocr/results/

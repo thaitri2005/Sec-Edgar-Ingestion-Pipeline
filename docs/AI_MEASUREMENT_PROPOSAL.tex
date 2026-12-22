@@ -1,0 +1,327 @@
+\documentclass[10.5pt,a4paper]{article}
+
+\usepackage[margin=0.85in,headheight=22pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{mathpazo}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{tcolorbox}
+\usepackage[hidelinks]{hyperref}
+
+% Palette matching clean academic proposal style
+\definecolor{Navy}{HTML}{1B365D}
+\definecolor{MutedGray}{HTML}{5A6772}
+\definecolor{LightBg}{HTML}{F4F7FA}
+\definecolor{BorderGray}{HTML}{D0D7DE}
+
+% Section formatting
+\titleformat{\section}{\large\bfseries\color{Navy}}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries\color{Navy}}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{1.3ex plus 0.3ex minus 0.2ex}{0.5ex}
+\titlespacing*{\subsection}{0pt}{0.9ex plus 0.2ex minus 0.2ex}{0.35ex}
+
+% Headers and footers
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{MutedGray}Measuring AI disclosure in SEC filings}
+\fancyhead[R]{\footnotesize\color{MutedGray}Revised methodology proposal (v2)}
+\fancyfoot[C]{\footnotesize\color{MutedGray}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{BorderGray}\leaders\hrule height \headrulewidth\hfill}}
+
+% Compact lists
+\setlist[itemize]{nosep,leftmargin=1.4em,topsep=3pt,itemsep=2pt}
+\setlist[enumerate]{nosep,leftmargin=1.6em,topsep=3pt,itemsep=2pt}
+
+% Callout box
+\newtcolorbox{summarybox}[1][]{
+  colback=LightBg,
+  colframe=Navy,
+  coltitle=white,
+  boxrule=0.6pt,
+  arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,
+  fonttitle=\bfseries\small,
+  title=#1
+}
+
+\newtcolorbox{schemabox}{
+  colback=LightBg,
+  colframe=BorderGray,
+  boxrule=0.5pt,
+  arc=2pt,
+  left=8pt,right=8pt,top=4pt,bottom=4pt
+}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\ttfamily\footnotesize\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\begin{document}
+
+\thispagestyle{plain}
+
+\begin{center}
+  {\LARGE\bfseries\color{Navy} Measuring Bank AI Disclosure in SEC 10-K Filings}\\[0.35em]
+  {\large\color{MutedGray} Revised Methodology Proposal (v2 --- Concrete, Fast-Track Bank Panel)}\\[0.45em]
+  {\small\color{MutedGray} December 22, 2026 \quad$\cdot$\quad Scope: US Banks (2009--2026), Extensible to All SEC Sectors}
+\end{center}
+
+\vspace{0.2em}
+
+\begin{summarybox}[Executive Summary: What Changed from v1]
+This revised proposal streamlines the earlier methodology into a concrete,
+runnable pipeline built directly on our completed \code{SEC\_DATA} corpus so the
+bank-year AI panel can be delivered by the end of the week:
+\begin{itemize}
+  \item \textbf{Core dimensions kept:} \textbf{Extent} (overall, by 7 keyword subcategories, and by 10-K section), \textbf{Content} (4 mutually exclusive buckets), and \textbf{Specificity} (0--2 scale).
+  \item \textbf{Complex parameters cut from v1:} Sentence embeddings, cross-year similarity ($\text{sim}_i^{\text{prev}}$), peer boilerplate ($\text{peer}_i$), novelty weights ($w_i$), and the composite index ($\text{AIDQ}_f$) are deferred to optional v2. A transparent \textbf{Cheap-Talk Ratio} is retained at zero extra compute cost.
+  \item \textbf{Broader pre-2022 coverage:} Replaces the narrow pilot keyword list with the team's 510-term \code{AI\_keyword\_2026.csv} dictionary (covering \code{ML}, \code{NLP}, \code{GeneralAI}, \code{CV}, \code{GenAI}, \code{Agent}, and \code{Other}) so we can test empirically whether broader AI/ML terms yield pre-ChatGPT variation.
+  \item \textbf{Bank-first, all-sectors-ready:} Prioritizes US banks in \code{Bank\_Ticker.xlsx} (645 unique \code{BANK\_ID}s, including delisted banks). The exact same CLI scales to all 156k 10-Ks afterward via a single flag.
+\end{itemize}
+\end{summarybox}
+
+\section{Design Scope: v1 vs.\ Revised v2}
+
+The broader empirical study needs a small, transparent set of firm-year AI usage
+variables for US banks. Table~\ref{tab:scope} summarizes the simplifications
+made to eliminate methodological ambiguity and execution bottlenecks.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{} >{\bfseries}L{3.1cm} Y Y @{}}
+\toprule
+Component & Earlier Proposal (v1) & Revised Approach (v2, This Document) \\
+\midrule
+Filing scope & 10-K, 10-Q, 8-K & \textbf{10-K only} for v1 (annual panel matches bank regressions; 10$\times$ faster). \\
+Dictionary & Narrow pilot list (near-zero hits before 2023) & Full 510-term \code{AI\_keyword\_2026.csv} tracked across \textbf{7 subcategories}. \\
+Disambiguation & Separate filtering step & Handled jointly in \textbf{single-pass LLM} (\code{is\_ai} = 0/1) after pilot audit. \\
+Content \& Specificity & Multi-stage scoring + 0--4 scale & \textbf{Single-pass JSON}: 4 content buckets + concrete \textbf{0--2 specificity} scale. \\
+Novelty / Boilerplate & Embeddings, $\text{sim}_i^{\text{prev}}$, $\text{peer}_i$, $w_i$, $\text{AIDQ}_f$ & \textbf{Cut from v1} (optional v2). \code{CheapTalk} kept directly from Content + Specificity. \\
+\bottomrule
+\end{tabularx}
+\caption{Key simplifications from v1 to v2.}
+\label{tab:scope}
+\end{table}
+
+\section{Corpus and Bank Sample Construction}
+
+\subsection{Completed SEC 10-K Text Foundation}
+All source filings are already acquired, verified, and cleaned in
+\code{SEC\_DATA}:
+\begin{itemize}
+  \item \textbf{Clean primary text (\code{clean-v2}):} 149,154 filings from 2009--2025 (Run~2) plus 6,927 filings from 2026 (Run~7, mostly fiscal 2025) = \textbf{156,081 clean 10-Ks}. HTML line wraps are repaired into intact paragraphs, and Exhibit~13 (\code{EX-13}) annual report text is appended after \code{<{}<{}<EXHIBIT EX-13>{}>{}>} (essential for banks, 1--3\% of which place MD\&A in Exhibit~13).
+  \item \textbf{Header metadata (\code{filing\_entities}):} Complete registrant headers (all co-registrant CIKs, SIC codes, states, and fiscal year ends) for 1,085,312 filings stored in \code{metadata.db}.
+\end{itemize}
+
+\subsection{Bank Sample Crosswalk (\code{Bank\_Ticker.xlsx} \texorpdfstring{$\rightarrow$}{->} SEC \code{CIK})}
+\code{Bank\_Ticker.xlsx} contains 690 rows representing 645 unique \code{BANK\_ID}s
+(FRB RSSD IDs), 633 unique \code{permco} / \code{permno} pairs, and 668 unique
+\code{ticker}s across 2009--2026, \textbf{including delisted banks}. Forty-two
+\code{BANK\_ID}s carry multiple tickers over time (e.g., \code{BBT}/\code{TFC},
+\code{OZRK}/\code{OZK}) and 20 tickers appear under more than one \code{BANK\_ID}.
+Because \code{Bank\_Ticker.xlsx} has no \code{CIK} column and SEC's live ticker
+file omits delisted firms, the crosswalk is built explicitly:
+\begin{enumerate}
+  \item \textbf{Primary link:} Merge \code{cik} (or \code{gvkey}--\code{cik}) from the same WRDS/CRSP/Compustat pull used to create \code{Bank\_Ticker.xlsx}.
+  \item \textbf{Deterministic fallback \& cross-check:} Match against \code{filing\_entities} filtered to banking SIC codes (\code{6021, 6022, 6029, 6035, 6036, 6711, 6712, 6141, 6159, 6162, 6163}), SEC historical tickers, and normalized company names. Any ticker-only match resolving to a non-bank SIC is rejected to prevent recycled-ticker contamination.
+  \item \textbf{Explicit audit \& immediate path:} Export \code{bank\_cik\_crosswalk.csv} (with \code{match\_source}, \code{status}, \code{note}) and \code{bank\_unmatched.csv} so zero banks are dropped silently. Before a WRDS link file is available, \code{-{}-sample sic-banks} scans all active and delisted core-SIC banks (\code{6021, 6022, 6029, 6035, 6036, 6712}) immediately.
+\end{enumerate}
+
+\subsection{One Filing per (\code{cik}, \code{fiscal\_year})}
+\begin{itemize}
+  \item \textbf{Window:} Scan all 2009--2026 filings (Run~2 + Run~7). Because most US banks have Dec~31 fiscal year-ends, FY~2025 10-Ks (filed Feb--Mar~2026) are already captured, yielding a complete \textbf{FY~2009--2025} bank-year panel (early non-calendar FY~2026 filings included when present).
+  \item \textbf{Amendments:} Use original \code{10-K} filings; fall back to \code{10-K/A} only if no original \code{10-K} exists for that fiscal year (most \code{10-K/A} filings only amend Part~III proxy items).
+  \item \textbf{Fiscal year:} Assign \code{fiscal\_year} from \code{filings.report\_date} (period-end year); if missing, infer from \code{filing\_date} (year minus 1 if filed Jan--Apr, else filing year).
+  \item \textbf{Co-registrants:} Join via \code{filing\_entities.cik} rather than \code{filings.cik} alone so subsidiary and co-registrant banks are captured; deduplicate multiple 10-Ks in the same fiscal year by keeping the latest non-amendment filing.
+\end{itemize}
+
+\section{Stage 1: Deterministic Keyword Scan and Subcategory Extent}
+
+\subsection{Dictionary and Exact Tier Matching Rules}
+We use the team's 510-keyword dictionary (\code{AI\_keyword\_2026.csv}), grouped
+into seven technology subcategories (Table~\ref{tab:dict}). Every keyword is
+compiled strictly according to its \code{tier} rule:
+\begin{itemize}
+  \item \textbf{\code{tier1} (43 terms):} Case-sensitive, whole-token match (cannot occur inside a longer alphanumeric word).
+  \item \textbf{\code{tier2} (192 terms):} Case-insensitive, whole-token match.
+  \item \textbf{\code{tier3} (275 terms):} Case-insensitive substring match (may occur anywhere, including inside a longer word).
+\end{itemize}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{} l r Y @{}}
+\toprule
+\textbf{Subcategory} & \textbf{Keywords} & \textbf{Representative Terms} \\
+\midrule
+\code{ML} & 202 & \code{machine learning}, \code{ML}, \code{neural net}, \code{random forest}, \code{pytorch} \\
+\code{NLP} & 96 & \code{natural language processing}, \code{NLP}, \code{BERT}, \code{topic modeling} \\
+\code{GenAI} & 68 & \code{generative ai}, \code{large language model}, \code{LLM}, \code{gpt-4}, \code{RAG} \\
+\code{GeneralAI} & 48 & \code{artificial intelligence}, \code{AI}, \code{explainable ai}, \code{AI risk} \\
+\code{Other} & 44 & \code{ai/ml}, \code{ml/ai}, \code{hugging face}, \code{vertex ai}, \code{semantic search} \\
+\code{CV} & 37 & \code{computer vision}, \code{image recognition}, \code{opencv} \\
+\code{Agent} & 15 & \code{ai agent}, \code{agentic ai}, \code{langchain}, \code{copilot studio} \\
+\midrule
+\textbf{Total} & \textbf{510} & \textbf{43 \code{tier1} \quad$\cdot$\quad 192 \code{tier2} \quad$\cdot$\quad 275 \code{tier3}} \\
+\bottomrule
+\end{tabularx}
+\caption{Structure of \code{AI\_keyword\_2026.csv}. Tracking all 7 subcategories separately lets the team observe which technology group surges in which year and test pre-2022 coverage.}
+\label{tab:dict}
+\end{table}
+
+\subsection{Sentence Segmentation, Section Tagging, and Pilot Audit}
+Each \code{clean-v2} 10-K is split into sentences using a deterministic
+financial-text splitter (protecting abbreviations such as \code{Inc.},
+\code{Corp.}, \code{U.S.}, \code{N.A.}, \code{LL.M.}, and decimals) and tagged
+with its approximate 10-K section: \code{item1\_business} (Item~1),
+\code{item1a\_risk} (Item~1A), \code{item7\_mda} (Item~7 / \code{EX-13}), or
+\code{other}. For every matched sentence, Stage~1 extracts a 3-sentence window
+(\code{prev\_sentence}, \code{sentence}, \code{next\_sentence}).
+
+\paragraph{Mandatory Pilot False-Positive Audit (Day 1).}
+Several short \code{tier1} acronyms collide with standard banking terminology:
+\begin{itemize}
+  \item \code{ML} $\rightarrow$ \textbf{Merrill Lynch} (broker-dealer, underwriting, Bank of America);
+  \item \code{LLM} $\rightarrow$ \textbf{Master of Laws (\code{LL.M.} / \code{LLM})} in executive biographies;
+  \item \code{LDA} $\rightarrow$ \textbf{Loss Distribution Approach} (Basel~II/III operational risk);
+  \item \code{BERT}, \code{LUIS} $\rightarrow$ ALL-CAPS personal names in signature blocks;
+  \item \code{AI} $\rightarrow$ standalone acronym in tables or footnotes.
+\end{itemize}
+Before running Stage~2, Stage~1 outputs \code{keyword\_audit.csv} listing total
+hits, bank-year hits, pre-2023 vs.\ 2023+ hits, and 5 sample sentences per top
+keyword. This simultaneously verifies pre-2022 coverage and flags noisy acronyms
+for Stage~2 disambiguation.
+
+\section{Stage 2: Single-Pass LLM Classification}
+
+Because AI mentions in bank 10-Ks are sparse (roughly 0.2 per filing in 2023 and
+$\sim$4 in 2026), Stage~1 reduces $\sim$10,000+ bank 10-Ks to an estimated
+10,000--30,000 matched sentences. Each matched sentence (with its $\pm 1$
+sentence context, section tag, and matched keywords --- \textbf{zero leakage}:
+firm name, ticker, CIK, \code{BANK\_ID}, fiscal year, and filing date are
+never passed to the LLM) is classified \textbf{once} into a strict JSON object:
+
+\begin{schemabox}
+\small\ttfamily
+\{\\
+\hspace*{1.5em}"is\_ai": 0 | 1,\\
+\hspace*{1.5em}"content\_type": "actual\_use" | "plan\_investment" | "risk\_governance" |\\
+\hspace*{9.8em}"generic\_boilerplate" | "not\_ai",\\
+\hspace*{1.5em}"specificity": 0 | 1 | 2\\
+\}
+\end{schemabox}
+
+\subsection{Classification Rubric and Worked Examples}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{} >{\bfseries}L{3.7cm} Y @{}}
+\toprule
+Field / Label & Operational Definition \\
+\midrule
+\code{is\_ai = 0} & False positive (\code{ML} = Merrill Lynch, \code{LLM} = law degree, \code{LDA} = Loss Distribution Approach, personal name, or non-AI acronym). Forces \code{content\_type = "not\_ai"}, \code{specificity = 0}. \\
+\code{is\_ai = 1} & Genuinely refers to AI, ML, NLP, CV, generative AI, or AI agents. \\
+\midrule
+\code{actual\_use} & Bank currently deploys or uses AI in operations, underwriting, fraud/AML, customer service, or products. \\
+\code{plan\_investment} & Bank plans to adopt, pilot, develop, hire for, or invest in AI in the future. \\
+\code{risk\_governance} & AI risk factors, AI-enabled fraud/cyber threats, regulatory compliance, model risk management, or AI ethics/governance policies. \\
+\code{generic\_boilerplate} & General industry commentary, macro trends, or competitor mentions with no firm deployment, plan, or governance action. \\
+\midrule
+\code{specificity = 0} & \textbf{Generic:} Vague statement with no concrete banking function, tool, or metric. \\
+\code{specificity = 1} & \textbf{Functional:} Names a concrete banking function or use case (e.g., fraud detection, credit scoring, AML monitoring, customer chatbot, loan document review). \\
+\code{specificity = 2} & \textbf{Concrete / Verifiable:} Names a specific internal system, product, vendor/model, business unit, dollar/headcount investment, or quantitative outcome. \\
+\bottomrule
+\end{tabularx}
+\caption{Single-pass LLM classification rubric for matched sentences.}
+\label{tab:rubric}
+\end{table}
+
+\paragraph{Concrete Examples (including Cheap-Talk Classification).}
+\begin{itemize}
+  \item \emph{Cheap talk (\code{generic\_boilerplate}, $s=0$):} ``Rapid advances in artificial intelligence may reshape the financial services industry and intensify competition.'' $\rightarrow$ counts toward numerator of \code{cheap\_talk\_ratio}.
+  \item \emph{Cheap talk (\code{plan\_investment}, $s=0$):} ``We intend to explore artificial intelligence opportunities across our franchise in the coming years.'' $\rightarrow$ counts toward numerator of \code{cheap\_talk\_ratio}.
+  \item \emph{Substantive functional use (\code{actual\_use}, $s=1$):} ``We utilize machine learning models to detect anomalous card transactions and support anti-money laundering monitoring.'' $\rightarrow$ not cheap talk.
+  \item \emph{Concrete verifiable deployment (\code{actual\_use}, $s=2$):} ``In 2025, we deployed our internal generative AI assistant to 45,000 commercial bankers, reducing credit memo drafting time by 30\%.'' $\rightarrow$ not cheap talk.
+\end{itemize}
+
+\subsection{Compute and Optional Validation Protocol}
+Stage~2 runs via an OpenAI-compatible HTTP client supporting either local
+\textbf{vLLM} on the workstation's RTX 4080 SUPER
+(\code{Qwen2.5-14B-Instruct-AWQ} or \code{7B-AWQ}, $\sim$15--30 minutes, \$0,
+temperature~0) or a hosted API. \textbf{No manual annotation is required to run
+the pipeline.} For delivery, a 15-minute spot check of \code{keyword\_audit.csv}
+and \code{example\_sentences.md} verifies false-positive filtering. For the
+paper appendix later, \code{eval-gold} scores an optional \textbf{150-sentence
+stratified gold set} (50 from 2009--2022, 100 from 2023--2026) against:
+\code{is\_ai} F1 $\ge 0.92$, \code{content\_type} macro-F1 $\ge 0.80$, and
+\code{specificity} quadratic-weighted Cohen's $\kappa \ge 0.75$.
+
+\section{Stage 3: Final Bank-Year Regression Variables}
+
+The output is a single analysis-ready panel (\code{bank\_ai\_panel\_2009\_2026.csv})
+keyed by (\code{BANK\_ID}, \code{permco}, \code{permno}, \code{cik},
+\code{fiscal\_year}). Let $N_f$ be the total sentences in filing $f$ and
+$N_f^{\text{AI}}$ be the count of validated (\code{is\_ai = 1}) AI sentences.
+
+\begin{equation}
+  \text{ai\_sent\_per\_1k}_f = \frac{1000}{N_f}\, N_f^{\text{AI}},
+  \qquad
+  \text{ai\_spec\_weighted\_per\_1k}_f = \frac{1000}{N_f} \sum_{i \in \text{AI}_f} \frac{1 + s_i}{3},
+  \label{eq:intensity}
+\end{equation}
+\begin{equation}
+  \text{cheap\_talk\_ratio}_f = \frac{N_f^{\text{generic}} + N_f^{\text{plan},\, s=0}}{N_f^{\text{AI}}}
+  \qquad (\text{\code{NaN} when } N_f^{\text{AI}} = 0).
+  \label{eq:cheaptalk}
+\end{equation}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{} >{\bfseries}L{2.5cm} C{5.2cm} Y @{}}
+\toprule
+Dimension & \normalfont\textbf{Variables} & \textbf{Definition / Convention} \\
+\midrule
+Identifiers & BANK\_ID, permco, permno, ticker, cik, fiscal\_year, accession\_number, filing\_date, report\_date, n\_sentences, n\_words & Panel merge keys and filing-length controls. \\
+Extent (Overall) & ai\_any, ai\_sent\_count, ai\_sent\_per\_1k, log\_ai\_sent & Extensive margin ($\mathbb{1}(N_f^{\text{AI}}>0)$), validated count, per-1k intensity (Eq.~\ref{eq:intensity}), and $\ln(1 + N_f^{\text{AI}})$. \\
+Subcategories & ai\_any\_\{sub\}, ai\_sent\_\{sub\} & Validated indicator and count for each of \code{GeneralAI}, \code{ML}, \code{GenAI}, \code{NLP}, \code{CV}, \code{Agent}, \code{Other}. \\
+10-K Section & ai\_sent\_business\_mda, ai\_sent\_risk & Validated AI sentences in Item~1/Item~7 vs.\ Item~1A (Risk Factors). \\
+Content & ai\_sent\_\{actual\_use, plan, risk\_gov, generic\}, ai\_share\_*, ai\_actual\_use\_any & Counts, conditional shares (\code{NaN} if $N_f^{\text{AI}}=0$), and binary actual-use indicator. \\
+Specificity & ai\_spec\_mean, ai\_spec\_high\_count, ai\_spec\_weighted\_per\_1k & Mean $s_i \in [0,2]$ (\code{NaN} if $N_f^{\text{AI}}=0$), count with $s_i=2$, and weighted intensity (Eq.~\ref{eq:intensity}). \\
+Optional Bonus & cheap\_talk\_ratio & Share of generic or non-specific plan sentences (Eq.~\ref{eq:cheaptalk}). \\
+Robustness & raw\_ai\_any, raw\_ai\_sent\_count, raw\_ai\_sent\_\{sub\} & Pre-LLM dictionary counts for robustness checks. \\
+\bottomrule
+\end{tabularx}
+\caption{Final bank-year panel variables delivered for empirical regressions.}
+\label{tab:vars}
+\end{table}
+
+\section{Execution Schedule and Deferred v2 Extensions}
+
+\begin{itemize}
+  \item \textbf{Day 1 (Tue Dec 22):} Finalize \code{bank\_cik\_crosswalk.csv}; run Stage~1 scan over all bank 10-Ks ($\sim$3--5 min); share Day-1 keyword audit and pre-2022 subcategory trends with the team.
+  \item \textbf{Day 2 (Wed Dec 23):} Review Day-1 keyword audit; run 50-sentence LLM pilot check and lock prompt (\code{v1}). Optional: label 150-sentence gold set for paper appendix.
+  \item \textbf{Day 3 (Thu Dec 24):} Run Stage~2 classification over all matched bank sentences ($\sim$15--30 min) and build Stage~3 panel.
+  \item \textbf{Day 4 (Fri Dec 25):} Spot-check 10 known banks (JPM, BAC, WFC, C, ZION, plus 5 regional banks); deliver \code{bank\_ai\_panel\_2009\_2026.csv}, validation table, and labeled examples.
+\end{itemize}
+
+\paragraph{Deferred v2 Extensions (Post-Bank Delivery).}
+Once the bank panel is handed off, (1) running \code{-{}-sample all} extends the
+exact same measure to all 156k SEC 10-Ks; (2) embedding-based novelty weights
+($w_i$) can be computed downstream from \code{classified\_sentences.jsonl}
+without re-scanning or re-classifying; and (3) 10-Q/8-K filings can be added
+from the already-cleaned \code{clean-v2} corpus if needed.
+
+\end{document}

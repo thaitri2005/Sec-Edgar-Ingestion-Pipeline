@@ -34,6 +34,7 @@ dev = [
 [project.scripts]
 sec-edgar = "sec_edgar_pipeline.cli:main"
 vn-reports = "vn_report_pipeline.cli:main"
+ai-measure = "ai_measure_pipeline.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

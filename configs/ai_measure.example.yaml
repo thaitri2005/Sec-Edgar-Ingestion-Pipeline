@@ -1,0 +1,87 @@
+# AI Disclosure Measurement Pipeline configuration template.
+# Copy to configs/ai_measure.yaml and adjust paths if your layout differs.
+# Relative paths are resolved from the directory containing this YAML file.
+
+paths:
+  # Read-only SEC_DATA root produced by `sec-edgar`.
+  sec_data_root: ../SEC_DATA
+  # Separate derived output directory (never modifies SEC_DATA/metadata/metadata.db).
+  output_root: ../SEC_DATA/derived/ai-measure-v1
+  # Keyword dictionary and bank ticker list staged in the repository.
+  keywords_csv: ../data/AI_keyword_2026.csv
+  bank_xlsx: ../data/Bank_Ticker.xlsx
+  # Optional link file (e.g., WRDS/CRSP/Compustat CSV with cik and BANK_ID/permco/permno/ticker).
+  cik_link_csv: null
+  # Optional SEC ticker JSON (company_tickers.json or company_tickers_exchange.json).
+  sec_tickers_json: null
+  # Optional manual overrides CSV (columns: cik and BANK_ID or ticker).
+  manual_overrides_csv: null
+
+scan:
+  text_profile: clean-v2
+  # Fiscal years included in the scan/panel (queries filing_date through end_year + 1
+  # so Dec-31 FY end_year 10-Ks filed in early end_year + 1 are captured).
+  start_year: 2009
+  end_year: 2026
+  max_workers: 8
+  # Fall back to 10-K/A only when no original 10-K exists for (cik, fiscal_year).
+  include_amendments_fallback: true
+  # Core bank SIC codes used by `--sample sic-banks`.
+  bank_sic_codes:
+    - "6021"
+    - "6022"
+    - "6029"
+    - "6035"
+    - "6036"
+    - "6712"
+  # Extended financial/depository SIC codes accepted for ticker-only crosswalk verification.
+  extended_bank_sic_codes:
+    - "6021"
+    - "6022"
+    - "6029"
+    - "6035"
+    - "6036"
+    - "6711"
+    - "6712"
+    - "6141"
+    - "6159"
+    - "6162"
+    - "6163"
+  max_sentence_chars: 1500
+  max_context_chars: 600
+
+# Stage 2 LLM classifier (OpenAI-compatible API).
+# Defaults target the workstation's RTX 4080 SUPER 16 GB via Docker Desktop + vLLM
+# on port 8766 (separate from vn-ocr-vllm on port 8765).
+llm:
+  server_url: http://127.0.0.1:8766/v1
+  host_port: 8766
+  model: Qwen/Qwen2.5-14B-Instruct-AWQ
+  served_model_name: qwen25-14b-awq
+  quantization: awq_marlin
+  docker_image: vllm/vllm-openai:v0.32.0-cu129
+  container_name: ai-measure-vllm
+  hf_cache_volume: ai-measure-hf
+  gpu_memory_utilization: 0.88
+  max_model_len: 2048
+  max_num_seqs: 64
+  # Environment variable holding a Bearer API key (unused/optional for local vLLM).
+  api_key_env: AI_MEASURE_API_KEY
+  prompt_version: v1
+  temperature: 0.0
+  seed: 42
+  max_tokens: 128
+  max_workers: 24
+  request_timeout_seconds: 60.0
+  retry_limit: 3
+  backoff_base_seconds: 1.5
+  max_consecutive_server_errors: 10
+  commit_batch_size: 100
+  use_json_schema: true
+
+logging:
+  console_level: INFO
+  file_level: DEBUG
+  max_bytes: 10485760
+  backup_count: 10
+  progress_every: 200

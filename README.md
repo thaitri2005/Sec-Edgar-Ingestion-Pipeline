@@ -6,6 +6,7 @@ Two resumable local pipelines collect and prepare corporate disclosures for NLP:
 | --- | --- | --- | --- | --- |
 | SEC EDGAR | `sec-edgar` | SEC quarterly indexes and filing archives | 10-K/10-Q: 2009–2025; 8-K: 2018–2025 | Immutable submission TXT/HTML and cleaned primary-document TXT |
 | Vietnam annual reports | `vn-reports` | Zenodo dataset `20949551`, version `1.0.0` | 2008–2025 | Immutable PDF, page JSONL, OCR output, normalized TXT, and quality labels |
+| AI disclosure measurement | `ai-measure` | Read-only `SEC_DATA` `clean-v2` 10-Ks + `AI_keyword_2026.csv` | FY 2009–2025 complete (2009–2026 filings) | Audited crosswalk, keyword audit, zero-leakage LLM labels, bank/CIK-year CSV panels |
 
 Both pipelines use SQLite checkpoints, atomic writes, structured logs, retries,
 and restart-safe commands. Runtime data stays outside Git.
@@ -14,6 +15,11 @@ and restart-safe commands. Runtime data stays outside Git.
 
 - SEC workflow, recovery, schema, and operational detail:
   [docs/PIPELINE_WORKFLOW.md](docs/PIPELINE_WORKFLOW.md)
+- AI disclosure measurement proposal (v2) and RTX 4080 SUPER runbook:
+  [docs/AI_MEASUREMENT_PROPOSAL.md](docs/AI_MEASUREMENT_PROPOSAL.md) ·
+  [PDF](docs/AI_MEASUREMENT_PROPOSAL.pdf) ·
+  [docs/AI_MEASUREMENT_RUNBOOK.md](docs/AI_MEASUREMENT_RUNBOOK.md) ·
+  [docs/AI_MEASUREMENT_IMPLEMENTATION_PLAN.md](docs/AI_MEASUREMENT_IMPLEMENTATION_PLAN.md)
 - Vietnam workflow, OCR, quality rules, and storage detail:
   [docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md](docs/VIETNAM_ANNUAL_REPORT_PIPELINE.md)
 - Experiments, benchmarks, and the reasoning behind current designs:
