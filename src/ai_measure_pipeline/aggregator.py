@@ -121,6 +121,8 @@ def _render_examples_markdown(
         ("Filtered False Positives (`is_ai = 0`, `not_ai`)", "not_ai", []),
     ]
     by_key = {key: items for _, key, items in buckets}
+    seen_ciks: dict[str, set[str]] = {key: set() for key in by_key}
+    overflow: dict[str, list[tuple[MatchedSentence, Any]]] = {key: [] for key in by_key}
 
     for sent in sentences:
         cls_row = cls_map.get(sent.sentence_uid)
@@ -146,7 +148,15 @@ def _render_examples_markdown(
         else:
             continue
         if len(by_key[key]) < per_bucket:
-            by_key[key].append((sent, cls_row))
+            if sent.cik not in seen_ciks[key]:
+                seen_ciks[key].add(sent.cik)
+                by_key[key].append((sent, cls_row))
+            elif len(overflow[key]) < per_bucket:
+                overflow[key].append((sent, cls_row))
+
+    for key, items in by_key.items():
+        if len(items) < per_bucket and overflow[key]:
+            items.extend(overflow[key][: per_bucket - len(items)])
 
     lines = [
         "# Example Labeled AI Disclosure Sentences",

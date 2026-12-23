@@ -15,6 +15,7 @@ from ai_measure_pipeline.evaluation import export_gold_sample, score_gold_sample
 from ai_measure_pipeline.io_utils import LockHeldError, load_cik_file
 from ai_measure_pipeline.llm_server import VllmServerError, VllmServerManager
 from ai_measure_pipeline.logging_config import configure_logging
+from ai_measure_pipeline.reporting import generate_summary_report
 from ai_measure_pipeline.scanner import ScanService, generate_audit_report
 
 
@@ -86,6 +87,14 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stats", help="Show scan and classification checkpoint counts")
     st.add_argument("--prompt-version", type=str)
     st.add_argument("--json", action="store_true", dest="as_json")
+
+    rp = sub.add_parser("report", help="Generate descriptive charts (SVG), tables (CSV/MD/TeX), and HTML report")
+    rp.add_argument("--banks-csv", type=Path, help="Bank panel CSV (defaults to panel_banks_v2 or panel)")
+    rp.add_argument("--all-csv", type=Path, help="Optional all-sector panel CSV for benchmark comparison")
+    rp.add_argument("--output-dir", type=Path, help="Report output directory (defaults to <output_root>/report)")
+    rp.add_argument("--start-year", type=int, default=2009)
+    rp.add_argument("--end-year", type=int, default=2025)
+    rp.add_argument("--top-n", type=int, default=15)
 
     return parser
 
@@ -285,6 +294,23 @@ def main(argv: list[str] | None = None) -> int:
                         f"is_ai=0: {cls['is_ai_no']:,}), "
                         f"failed={cls['failed']:,}, pending={cls['pending']:,}"
                     )
+            return 0
+
+        if args.command == "report":
+            default_banks = config.paths.output_root / "panel_banks_v2" / "cik_ai_panel_2009_2026.csv"
+            default_panel = config.paths.output_root / "panel" / "cik_ai_panel_2009_2026.csv"
+            banks_csv = args.banks_csv or (default_banks if default_banks.exists() else default_panel)
+            all_csv = args.all_csv or (default_panel if default_banks.exists() and default_panel.exists() else None)
+            out_dir = args.output_dir or (config.paths.output_root / "report")
+            summary = generate_summary_report(
+                banks_csv=banks_csv,
+                all_csv=all_csv,
+                output_dir=out_dir,
+                start_year=args.start_year,
+                end_year=args.end_year,
+                top_n=args.top_n,
+            )
+            print(json.dumps(summary, indent=2))
             return 0
 
         parser.error(f"Unknown command: {args.command}")

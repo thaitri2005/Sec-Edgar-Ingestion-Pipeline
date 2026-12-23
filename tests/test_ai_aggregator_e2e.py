@@ -243,3 +243,74 @@ def test_full_cli_e2e_and_incomplete_guard(tmp_path: Path, monkeypatch: pytest.M
     examples_text = (out_root / "panel" / "example_sentences.md").read_text(encoding="utf-8")
     assert "Merrill Lynch" in examples_text
     assert "Erica" in examples_text
+
+    # Stage 4: descriptive report pack (SVG charts + CSV/MD/LaTeX tables + HTML report)
+    cik_panel = out_root / "panel" / "cik_ai_panel_2023_2025.csv"
+    assert (
+        ai_main(
+            [
+                "--config",
+                str(cfg_path),
+                "report",
+                "--banks-csv",
+                str(cik_panel),
+                "--start-year",
+                "2023",
+                "--end-year",
+                "2025",
+            ]
+        )
+        == 0
+    )
+    report_dir = out_root / "report"
+    assert (report_dir / "ai_disclosure_summary_report.html").exists()
+    assert (report_dir / "fig1_ai_adoption_banks_vs_all.svg").exists()
+    assert (report_dir / "fig2_bank_content_composition.svg").exists()
+    assert (report_dir / "fig3_bank_subcategories.svg").exists()
+    assert (report_dir / "summary_stats.csv").exists()
+    assert (report_dir / "summary_stats.tex").exists()
+    assert (report_dir / "top_banks_2025.csv").exists()
+    assert "<svg" in (report_dir / "ai_disclosure_summary_report.html").read_text(encoding="utf-8")
+
+
+def test_example_sentences_prefers_diverse_ciks() -> None:
+    from ai_measure_pipeline.aggregator import _render_examples_markdown
+    from ai_measure_pipeline.models import MatchedSentence
+
+    def mk(uid: str, cik: str, text: str) -> MatchedSentence:
+        return MatchedSentence(
+            sentence_uid=uid,
+            accession_number=uid.split(":")[0],
+            cik=cik,
+            fiscal_year=2025,
+            sentence_idx=1,
+            section="item1_business",
+            prev_sentence="",
+            sentence=text,
+            next_sentence="",
+            matched_keywords=("AI",),
+            matched_subcategories=("GeneralAI",),
+            matched_tiers=("tier1",),
+        )
+
+    sents = [
+        mk("a1:1", "0000000001", "Company A first AI sentence."),
+        mk("a1:2", "0000000001", "Company A second AI sentence."),
+        mk("a1:3", "0000000001", "Company A third AI sentence."),
+        mk("b1:1", "0000000002", "Company B AI sentence."),
+        mk("c1:1", "0000000003", "Company C AI sentence."),
+    ]
+    cls_map = {
+        s.sentence_uid: {
+            "status": "SUCCESS",
+            "is_ai": 1,
+            "content_type": "actual_use",
+            "specificity": 2,
+        }
+        for s in sents
+    }
+    md = _render_examples_markdown(sents, cls_map, model_id="m", prompt_version="v2", per_bucket=3)
+    assert "Company A first AI sentence." in md
+    assert "Company A second AI sentence." not in md
+    assert "Company B AI sentence." in md
+    assert "Company C AI sentence." in md
