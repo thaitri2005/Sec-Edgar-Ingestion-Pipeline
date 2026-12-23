@@ -242,3 +242,100 @@ characters (one U+FFFD in the 10-K sample). All 27,760 text-v3 artifacts match.
   `--document-id`, survives a crash, and measures image coverage on PDFium;
   the audit ignores stale TXT of requeued documents that failed; five
   consecutive generation failures on a healthy-looking server abort the run.
+
+---
+
+## 2026-12-22 – 2026-12-23 — AI-disclosure measure: banks, then all sectors
+
+**Question:** Can keyword matching plus a local LLM label give a firm-year AI
+measure that separates use, plans, risk talk and boilerplate, for banks and
+then for every 10-K filer?
+
+**Setup.** `ai-measure`: Stage 1 keyword scan of clean-v2 10-K text, Stage 2
+sentence labels (`is_ai`, content, specificity) from Qwen2.5-14B-Instruct-AWQ on
+local vLLM (temperature 0), Stage 3 firm-year panel. Fiscal years 2009–2026;
+fiscal 2026 is partial. Outputs are in `SEC_DATA/derived/ai-measure-v1/`.
+
+**Bank scan (`--sample sic-banks`).** 8,328 filings from 1,027 CIKs, 5,575
+matched sentences, 0 missing files. The first scanner ran at 1.2 filings/s;
+with the document prefilter and process pool (`ca281bd`) it ran at 53.9
+filings/s (8,308 filings in 2 min 34 s).
+
+**Bank labels, prompt v1 → v2.** v1 labelled all 5,575 sentences with 0 failures
+(4,807 AI, 707 filings), but QA of the output found:
+
+| Finding in v1 | Action |
+| --- | --- |
+| `specificity = 2` was never assigned | Calibrated prompt v2 (`d1ac798`) |
+| Some sentences had the wrong content label | Calibrated prompt v2 (`d1ac798`) |
+| Panel CSV had two `ai_sent_other` columns | Section count renamed `ai_sent_sec_other` (`d1ac798`) |
+| First v2 run: 10 of 5,575 sentences exceeded the 2,048-token limit | `max_model_len` 3072 (`f8fec9c`); all 10 passed on retry |
+
+Final bank v2 panel: 5,575/5,575 labelled, 4,694 validated AI sentences in 693
+filings, backed up in `panel_banks_v2/`. `specificity = 2` is now used (30
+sentences: 20 actual use, 10 risk/governance).
+
+**Bank crosswalk.** With SEC `company_tickers.json`, 243 of 645 `BANK_ID`s
+matched (240 CIKs), giving 3,567 bank-years. That file lists current tickers
+only, so delisted and acquired banks are mostly missing: survivorship bias.
+Three CIKs are each shared by two `BANK_ID`s.
+
+**Full-corpus scan (`--sample all`).** 128,362 company-years, 18,722 CIKs, 125,222
+unique filings, 205,318 matched sentences, 0 missing files, 21 min (91.4
+filings/s, 12 processes).
+
+**Non-bank QA before the full run.** The `--limit 200` pilot (200 succeeded, 173
+AI) was all AMD, because rows are taken in accession order. A separate random
+and keyword-stratified probe, not saved to the database, was therefore read by
+Claude: of 157 sentences labelled AI in a random 200, about 1–2 were clear false
+positives (typically "AI" in a company name), below the 15% stop rule. The 60
+longest inputs fitted the context limit. This was not a human-coded validation
+and did not measure recall.
+
+**Full-corpus labels and panel.** 199,543/199,543 remaining sentences succeeded,
+0 failures, 4 h 06 m 44 s (13.5 sentences/s), with the same v2 prompt as the banks
+(`prompt_sha256` `0c00d1a6…`). The panel has 128,362 company-years, 16,496 with
+validated AI, and 170,001 validated AI sentences out of 207,548. These sentence
+totals count a filing once per co-filing company, so they exceed the unique
+count of 205,318.
+
+| Content | Specificity 0 | 1 | 2 |
+| --- | ---: | ---: | ---: |
+| Actual use | 390 | 37,715 | 9,891 |
+| Plan/investment | 6,690 | 13,786 | 741 |
+| Risk/governance | 32,616 | 38,518 | 445 |
+| Generic boilerplate | 29,209 | 0 | 0 |
+
+**Share of company-years with `ai_any = 1`.** Banks are the SIC-code sample, which
+is also included in all sectors.
+
+| Fiscal year | All sectors, n | All sectors, % | Banks, n | Banks, % |
+| --- | ---: | ---: | ---: | ---: |
+| 2009 | 9,178 | 0.8 | 723 | 0.0 |
+| 2010 | 8,747 | 0.9 | 683 | 0.0 |
+| 2011 | 8,369 | 1.0 | 657 | 0.0 |
+| 2012 | 8,072 | 1.1 | 587 | 0.0 |
+| 2013 | 7,952 | 1.3 | 554 | 0.0 |
+| 2014 | 7,811 | 1.5 | 536 | 0.0 |
+| 2015 | 7,521 | 1.8 | 505 | 0.0 |
+| 2016 | 7,259 | 2.6 | 473 | 0.0 |
+| 2017 | 7,037 | 5.0 | 453 | 0.2 |
+| 2018 | 6,875 | 7.6 | 444 | 1.6 |
+| 2019 | 6,723 | 9.4 | 429 | 2.6 |
+| 2020 | 6,935 | 12.3 | 411 | 4.1 |
+| 2021 | 7,647 | 16.9 | 398 | 6.0 |
+| 2022 | 7,336 | 18.5 | 382 | 7.9 |
+| 2023 | 6,838 | 35.6 | 374 | 32.1 |
+| 2024 | 6,606 | 51.1 | 359 | 57.7 |
+| 2025 | 6,518 | 63.2 | 341 | 77.4 |
+
+**Open items:**
+- Crosswalk: needs the WRDS `permco -> cik` link to recover delisted banks.
+- Outside banks, `actual_use` includes selling AI products (e.g. AMD chips), so it
+  is not a measure of AI adoption.
+- `example_sentences.md` follows accession order, so all its examples are AMD and
+  do not represent the corpus.
+- Possible false negatives: the three AMD sentences shown there as `not_ai` look
+  like real AI mentions. The rate is unknown.
+- Labels still need hand-coding on a random sample that includes rejected
+  sentences.
