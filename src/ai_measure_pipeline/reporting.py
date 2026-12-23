@@ -168,7 +168,7 @@ def _svg_line_chart(
     height: int = 440,
 ) -> str:
     """Render a clean publication-style vector SVG line chart with zero external deps."""
-    ml, mr, mt, mb = 68, 28, 72, 76
+    ml, mr, mt, mb = 68, 76, 72, 76
     pw = width - ml - mr
     ph = height - mt - mb
 
@@ -219,7 +219,7 @@ def _svg_line_chart(
             f'stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4,4" />'
         )
         parts.append(
-            f'<text x="{hx + 5:.1f}" y="{mt + 14}" font-size="10.5" fill="#64748b">Post-ChatGPT (FY {highlight_year})</text>'
+            f'<text x="{hx - 6:.1f}" y="{mt + 14}" text-anchor="end" font-size="10.5" fill="#64748b">Post-ChatGPT (FY {highlight_year})</text>'
         )
 
     # X axis baseline & labels
@@ -240,7 +240,8 @@ def _svg_line_chart(
         f'transform="rotate(-90 18 {mt + ph / 2:.1f})">{html.escape(y_label)}</text>'
     )
 
-    # Series polylines, points, and endpoint labels
+    # Series polylines and points
+    end_labels: list[dict[str, Any]] = []
     for s in series:
         color = s["color"]
         dash = s.get("dash", "")
@@ -257,11 +258,38 @@ def _svg_line_chart(
             last_v = s["values"][-1]
             lx = x_pos(len(s["values"]) - 1)
             ly = y_pos(last_v)
-            dy = s.get("end_label_dy", -8)
+            end_labels.append({"x": lx, "y": ly, "adj_y": ly, "val": last_v, "color": color})
+
+    # De-overlap end labels vertically inside the right margin (min 14px gap)
+    min_gap = 14.0
+    end_labels.sort(key=lambda item: item["y"])
+    for idx in range(1, len(end_labels)):
+        prev_y = end_labels[idx - 1]["adj_y"]
+        if end_labels[idx]["adj_y"] < prev_y + min_gap:
+            end_labels[idx]["adj_y"] = prev_y + min_gap
+    # Push back up from bottom if overflowed below plot baseline
+    bottom_limit = mt + ph + 4.0
+    if end_labels and end_labels[-1]["adj_y"] > bottom_limit:
+        shift = end_labels[-1]["adj_y"] - bottom_limit
+        for item in end_labels:
+            item["adj_y"] -= shift
+        for idx in range(len(end_labels) - 2, -1, -1):
+            if end_labels[idx]["adj_y"] > end_labels[idx + 1]["adj_y"] - min_gap:
+                end_labels[idx]["adj_y"] = end_labels[idx + 1]["adj_y"] - min_gap
+
+    for item in end_labels:
+        lx = item["x"]
+        ly = item["y"]
+        ay = item["adj_y"]
+        if abs(ay - ly) > 1.5:
             parts.append(
-                f'<text x="{lx - 2:.1f}" y="{ly + dy:.1f}" text-anchor="end" font-size="11" '
-                f'font-weight="700" fill="{color}">{last_v:.1f}%</text>'
+                f'<line x1="{lx + 4:.1f}" y1="{ly:.1f}" x2="{lx + 11:.1f}" y2="{ay:.1f}" '
+                f'stroke="{item["color"]}" stroke-width="1" stroke-opacity="0.6" />'
             )
+        parts.append(
+            f'<text x="{lx + 14:.1f}" y="{ay + 4:.1f}" text-anchor="start" font-size="11" '
+            f'font-weight="700" fill="{item["color"]}">{item["val"]:.1f}%</text>'
+        )
 
     # Legend at bottom
     leg_x = ml
@@ -556,13 +584,13 @@ def _render_html_report(
     {all_kpi}
   </div>
 
-  <h2>Figure 1. AI Disclosure Adoption: U.S. Banks vs. All SEC 10-K Filers</h2>
+  <h2>Figure 1. AI Disclosure Prevalence: U.S. Banks vs. All SEC 10-K Filers</h2>
   <div class="chart-card">{fig1_svg}</div>
 
   <h2>Figure 2. Bank AI Disclosure Composition by Content Type</h2>
   <div class="chart-card">{fig2_svg}</div>
 
-  <h2>Figure 3. Bank AI Subcategory Adoption Wave</h2>
+  <h2>Figure 3. Bank AI Disclosure by Technology Subcategory</h2>
   <div class="chart-card">{fig3_svg}</div>
 
   <h2>Table 1. Bank AI Variable Descriptive Statistics (FY {start_year}–{end_year})</h2>
@@ -767,7 +795,7 @@ def generate_summary_report(
     write_text_atomic(output_dir / "fig2_bank_content_composition.svg", fig2_svg)
 
     fig3_svg = _svg_line_chart(
-        title=f"U.S. Bank AI Adoption by Technology Subcategory (FY {recent_years[0]}–{recent_years[-1]})",
+        title=f"U.S. Bank AI Disclosure by Technology Subcategory (FY {recent_years[0]}–{recent_years[-1]})",
         subtitle="Share of bank 10-Ks with at least one validated AI sentence in each keyword subcategory.",
         years=recent_years,
         series=[
